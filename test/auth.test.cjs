@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { makeAllowedTempDir } = require('./helpers/fixture-dir.cjs');
-const { readBridgeConnectionConfig } = require('./helpers/bridge.cjs');
+const { slimConnection } = require('./helpers/bridge.cjs');
 
 const BRIDGE_PATH = path.resolve(__dirname, '..', 'mcp-bridge.cjs');
 let CONN_DIR;
@@ -27,8 +27,6 @@ let CONN_FILE;
 let BRIDGE_ENV;
 
 beforeEach(() => {
-  // Outgoing attachment fixtures need a path the policy allows. Every
-  // directory is unique and removed below.
   CONN_DIR = makeAllowedTempDir('tb-mcp-auth-');
   CONN_FILE = path.join(CONN_DIR, 'connection.json');
   // A missing/invalid pin must never fall through to a running instance.
@@ -88,58 +86,6 @@ function sendToBridge(message, { timeout = 10000, env = BRIDGE_ENV } = {}) {
   });
 }
 
-describe('Configured Thunderbird host', () => {
-  it('requires an explicit nonempty connection-file pin even for a loopback host', () => {
-    const host = { THUNDERBIRD_MCP_HOST: ' 127.0.0.2 ' };
-    for (const connectionFile of [undefined, '', ' ']) {
-      assert.throws(() => readBridgeConnectionConfig({
-        ...host, THUNDERBIRD_MCP_CONNECTION_FILE: connectionFile,
-      }), /THUNDERBIRD_MCP_HOST.*THUNDERBIRD_MCP_CONNECTION_FILE/);
-    }
-    assert.deepEqual(readBridgeConnectionConfig({
-      ...host, THUNDERBIRD_MCP_CONNECTION_FILE: CONN_FILE,
-    }), { host: '127.0.0.2', connectionFile: CONN_FILE });
-    assert.equal(readBridgeConnectionConfig({ THUNDERBIRD_MCP_HOST: ' ' }).host, undefined);
-  });
-
-  it('dials a pinned loopback alias and reports Host rejection and connection refusal', async (t) => {
-    const host = '127.0.0.2';
-    const token = 'a'.repeat(64);
-    const id = 1;
-    const requests = [];
-    let status = 200;
-    const server = http.createServer((req, res) => {
-      requests.push(req.headers);
-      req.resume();
-      res.writeHead(status);
-      res.end(status === 200 ? JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [] } }) : '<h1>Bad Request</h1>');
-    });
-    try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, host, resolve);
-      });
-    } catch (error) {
-      if (error.code === 'EADDRNOTAVAIL') return t.skip('loopback alias unavailable');
-      throw error;
-    }
-    t.after(() => { if (server.listening) return new Promise(resolve => server.close(resolve)); });
-    const { port } = server.address();
-    writeTestConnectionInfo(port, token);
-    const message = { jsonrpc: '2.0', id, method: 'tools/list' };
-    const options = { env: { ...BRIDGE_ENV, THUNDERBIRD_MCP_HOST: host } };
-    assert.deepEqual((await sendToBridge(message, options)).result.tools, []);
-    assert.equal(requests[0].authorization, `Bearer ${token}`);
-    assert.equal(requests[0].host, `${host}:${port}`);
-    status = 400;
-    assert.match((await sendToBridge(message, options)).error.message, /rejected the request \(HTTP 400\).*THUNDERBIRD_MCP_HOST/);
-    await new Promise(resolve => server.close(resolve));
-    const refusal = (await sendToBridge(message, options)).error.message;
-    assert.match(refusal, /ECONNREFUSED/);
-    assert.doesNotMatch(refusal, /Listen on all interfaces/);
-  });
-});
-
 it('bypasses environment HTTP proxies for authenticated requests to loopback', async (t) => {
   const token = 'a'.repeat(64);
   const message = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
@@ -155,111 +101,24 @@ it('bypasses environment HTTP proxies for authenticated requests to loopback', a
     server.listen(0, '127.0.0.1', resolve);
   });
   t.after(() => new Promise(resolve => server.close(resolve)));
-  writeTestConnectionInfo(server.address().port, token);
+  writeTestConnectionInfo({ port: server.address().port, token });
   const proxy = 'http://127.0.0.1:1';
   const env = {
-    ...BRIDGE_ENV, THUNDERBIRD_MCP_HOST: '',
+    ...BRIDGE_ENV, THUNDERBIRD_MCP_HOST: '192.0.2.1',
     NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxy, http_proxy: proxy, NO_PROXY: '', no_proxy: '',
   };
   assert.deepEqual(await sendToBridge(message, { env }), expected);
   assert.deepEqual(received, [`Bearer ${token}`]);
 });
 
-it('dispatches saveMessage locally and only sends getMessage to the pinned endpoint', async (t) => {
-  const rawSource = 'Subject: local export\r\n\r\ncaf\xe9';
-  const token = 'b'.repeat(64);
-  const received = [];
-  const server = http.createServer(async (req, res) => {
-    let payload = '';
-    req.setEncoding('utf8');
-    for await (const chunk of req) payload += chunk;
-    const request = JSON.parse(payload);
-    received.push({ request, authorization: req.headers.authorization });
-    const content = [{ type: 'text', text: JSON.stringify({ rawSource, subject: 'Local export' }) }];
-    res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { content } }));
-  });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  writeTestConnectionInfo(server.address().port, token);
-  const saveRoot = path.join(CONN_DIR, 'saves');
-  fs.mkdirSync(saveRoot, { mode: 0o700 });
-  const destDir = path.join(saveRoot, 'messages');
-  const response = await sendToBridge({
-    jsonrpc: '2.0', id: 1, method: 'tools/call',
-    params: { name: 'saveMessage', arguments: { messageId: 'message', folderPath: 'f', destDir } },
-  }, { env: { ...BRIDGE_ENV, THUNDERBIRD_MCP_SAVE_ROOT: saveRoot } });
-  assert.equal(received.length, 1);
-  assert.equal(received[0].authorization, `Bearer ${token}`);
-  assert.equal(received[0].request.params.name, 'getMessage');
-  assert.equal(received[0].request.params.arguments.rawSource, true);
-  const saved = JSON.parse(response.result.content[0].text);
-  assert.deepEqual(fs.readFileSync(saved.emlPath), Buffer.from(rawSource, 'latin1'));
-});
-
 /**
  * Write a test connection.json file.
  */
-function writeTestConnectionInfo(port, token, profileRoots) {
-  fs.mkdirSync(CONN_DIR, { recursive: true });
-  fs.writeFileSync(CONN_FILE, JSON.stringify({ port, token, pid: process.pid, profileRoots }), { encoding: 'utf8', mode: 0o600 });
+function writeTestConnectionInfo(fields) {
+  fs.writeFileSync(CONN_FILE, JSON.stringify(slimConnection(fields)), { mode: 0o600 });
 }
 
 describe('Auth: connection info file', () => {
-  for (const shape of ['profile metadata', 'old shape', 'malformed metadata', 'mixed local/UNC metadata']) {
-    it(`applies attachment policy with a verified connection using ${shape}`, async () => {
-      const requests = [];
-      const server = http.createServer((req, res) => {
-        let body = '';
-        req.on('data', chunk => { body += chunk; });
-        req.on('end', () => {
-          const message = JSON.parse(body);
-          requests.push(message);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }));
-        });
-      });
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-      try {
-        const profile = path.join(CONN_DIR, 'custom-profile');
-        const profiles = path.join(CONN_DIR, 'profiles');
-        const profileRoots = shape === 'old shape' ? undefined
-          : shape === 'malformed metadata' ? [profile, null]
-          : shape === 'mixed local/UNC metadata' ? [profile, '//server/share/profiles', profiles] : [profile, profiles];
-        writeTestConnectionInfo(server.address().port, 'a'.repeat(64), profileRoots);
-        const denied = [path.join(CONN_DIR, 'credential.ppk')];
-        if (shape !== 'old shape') denied.push(path.join(profile, 'abook.sqlite'));
-        if (shape === 'profile metadata' || shape === 'mixed local/UNC metadata') {
-          denied.push(path.join(profiles, 'other-profile', 'Mail', 'Inbox'));
-        }
-        for (const file of denied) {
-          const response = await sendToBridge({
-            jsonrpc: '2.0', id: 1, method: 'tools/call',
-            params: { name: 'saveDraft', arguments: { attachments: [file], profileRoots: [] } },
-          });
-          assert.equal(response.error.code, -32602);
-          assert.match(response.error.message, /Sensitive attachment path blocked/);
-        }
-        assert.equal(requests.length, 0);
-        const document = path.join(CONN_DIR, 'report.pdf');
-        fs.writeFileSync(document, 'ordinary document');
-        const response = await sendToBridge({
-          jsonrpc: '2.0', id: 2, method: 'tools/call',
-          params: { name: 'saveDraft', arguments: { attachments: [document] } },
-        });
-        assert.ok(response.result);
-        assert.equal(requests.length, 1);
-        assert.deepEqual(requests[0].params.arguments.attachments, [{
-          name: 'report.pdf', contentType: 'application/pdf', base64: Buffer.from('ordinary document').toString('base64'),
-        }]);
-      } finally {
-        await new Promise(resolve => server.close(resolve));
-      }
-    });
-  }
-
   it('bridge reads port and token from connection.json', async () => {
     let TEST_PORT;
     const TEST_TOKEN = 'a'.repeat(64);
@@ -286,7 +145,7 @@ describe('Auth: connection info file', () => {
 
     try {
       // Write connection info pointing to our mock server
-      writeTestConnectionInfo(TEST_PORT, TEST_TOKEN);
+      writeTestConnectionInfo({ port: TEST_PORT, token: TEST_TOKEN });
 
       const response = await sendToBridge({
         jsonrpc: '2.0',
@@ -307,6 +166,25 @@ describe('Auth: connection info file', () => {
     }
   });
 
+  it('rejects a pinned upstream connection file before opening a socket', async t => {
+    let connections = 0;
+    const server = http.createServer((req, res) => {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } }));
+    });
+    server.on('connection', () => connections++);
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const upstream = { port: server.address().port, token: 'a'.repeat(64), pid: process.pid };
+    fs.writeFileSync(CONN_FILE, JSON.stringify(upstream), { mode: 0o600 });
+
+    const response = await sendToBridge({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    assert.equal(connections, 0);
+    assert.match(response.error.message, /extensionId/);
+  });
+
   it('bridge fails closed when connection file is missing', async () => {
     // Remove connection file
     try { fs.unlinkSync(CONN_FILE); } catch { /* ignore */ }
@@ -323,7 +201,7 @@ describe('Auth: connection info file', () => {
     assert.ok(response.error, 'should return an error when connection file is missing');
     assert.match(response.error.message, /Connection file not found|Bridge error/);
     assert.match(response.error.message, /The add-on may be disabled in Thunderbird/);
-    assert.match(response.error.message, /#release-channel-and-experiment-api-add-ons/);
+    assert.match(response.error.message, /Thunderbird MCP Slim/);
   });
 
   it('includes the add-on hint when a discovered endpoint refuses the connection', async () => {
@@ -331,13 +209,13 @@ describe('Auth: connection info file', () => {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
     await new Promise(resolve => server.close(resolve));
-    writeTestConnectionInfo(port, 'a'.repeat(64));
+    writeTestConnectionInfo({ port, token: 'a'.repeat(64) });
 
     const response = await sendToBridge({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
     assert.equal(response.id, 3);
     assert.match(response.error.message, /ECONNREFUSED/);
     assert.match(response.error.message, /\nThe add-on may be disabled in Thunderbird/);
-    assert.match(response.error.message, /#release-channel-and-experiment-api-add-ons/);
+    assert.match(response.error.message, /Thunderbird MCP Slim/);
   });
 });
 
@@ -385,7 +263,7 @@ describe('Auth: token verification', () => {
   });
 
   it('succeeds with correct token', async () => {
-    writeTestConnectionInfo(TEST_PORT, CORRECT_TOKEN);
+    writeTestConnectionInfo({ port: TEST_PORT, token: CORRECT_TOKEN });
 
     const response = await sendToBridge({
       jsonrpc: '2.0',
@@ -399,7 +277,7 @@ describe('Auth: token verification', () => {
   });
 
   it('fails with wrong token', async () => {
-    writeTestConnectionInfo(TEST_PORT, 'c'.repeat(64));
+    writeTestConnectionInfo({ port: TEST_PORT, token: 'c'.repeat(64) });
 
     const response = await sendToBridge({
       jsonrpc: '2.0',
@@ -536,8 +414,7 @@ describe('Auth: connection file corruption', () => {
   });
 
   it('rejects connection file with missing port', async () => {
-    fs.mkdirSync(CONN_DIR, { recursive: true });
-    fs.writeFileSync(CONN_FILE, JSON.stringify({ token: 'abc' }), { encoding: 'utf8', mode: 0o600 });
+    writeTestConnectionInfo({ token: 'a'.repeat(64) });
 
     const response = await sendToBridge({
       jsonrpc: '2.0',
@@ -551,8 +428,7 @@ describe('Auth: connection file corruption', () => {
   });
 
   it('rejects connection file with missing token', async () => {
-    fs.mkdirSync(CONN_DIR, { recursive: true });
-    fs.writeFileSync(CONN_FILE, JSON.stringify({ port: 19999 }), { encoding: 'utf8', mode: 0o600 });
+    writeTestConnectionInfo({ port: 19999 });
 
     const response = await sendToBridge({
       jsonrpc: '2.0',
@@ -566,8 +442,7 @@ describe('Auth: connection file corruption', () => {
   });
 
   it('rejects connection file with null port', async () => {
-    fs.mkdirSync(CONN_DIR, { recursive: true });
-    fs.writeFileSync(CONN_FILE, JSON.stringify({ port: null, token: 'abc' }), { encoding: 'utf8', mode: 0o600 });
+    writeTestConnectionInfo({ port: null, token: 'a'.repeat(64) });
 
     const response = await sendToBridge({
       jsonrpc: '2.0',
@@ -580,8 +455,7 @@ describe('Auth: connection file corruption', () => {
   });
 
   it('rejects connection file with empty string token', async () => {
-    fs.mkdirSync(CONN_DIR, { recursive: true });
-    fs.writeFileSync(CONN_FILE, JSON.stringify({ port: 19999, token: '' }), { encoding: 'utf8', mode: 0o600 });
+    writeTestConnectionInfo({ port: 19999, token: '' });
 
     const response = await sendToBridge({
       jsonrpc: '2.0',
@@ -594,8 +468,7 @@ describe('Auth: connection file corruption', () => {
   });
 
   it('rejects connection file with port=0', async () => {
-    fs.mkdirSync(CONN_DIR, { recursive: true });
-    fs.writeFileSync(CONN_FILE, JSON.stringify({ port: 0, token: 'abc' }), { encoding: 'utf8', mode: 0o600 });
+    writeTestConnectionInfo({ port: 0, token: 'a'.repeat(64) });
 
     const response = await sendToBridge({
       jsonrpc: '2.0',
@@ -637,11 +510,10 @@ describe('Auth: connection file corruption', () => {
     TEST_PORT = server.address().port;
 
     try {
-      fs.mkdirSync(CONN_DIR, { recursive: true });
-      fs.writeFileSync(CONN_FILE, JSON.stringify({
+      writeTestConnectionInfo({
         port: TEST_PORT, token: TEST_TOKEN, pid: 12345,
         version: '2.0', extraField: 'should be ignored'
-      }), { encoding: 'utf8', mode: 0o600 });
+      });
 
       const response = await sendToBridge({
         jsonrpc: '2.0',
@@ -687,7 +559,7 @@ describe('Auth: connection file corruption', () => {
         const testCase = cases[i];
         const id = 29 + i;
         requestCount = 0;
-        writeTestConnectionInfo(TEST_PORT, testCase.token);
+        writeTestConnectionInfo({ port: TEST_PORT, token: testCase.token });
 
         const response = await sendToBridge({
           jsonrpc: '2.0',
@@ -727,7 +599,7 @@ describe('Auth: bridge handles MCP lifecycle locally', () => {
 
     assert.equal(response.id, 40);
     assert.ok(response.result);
-    assert.equal(response.result.serverInfo.name, 'thunderbird-mcp');
+    assert.equal(response.result.serverInfo.name, 'thunderbird-mcp-slim');
   });
 
   it('ping succeeds without connection file', async () => {
@@ -841,7 +713,7 @@ describe('Auth: bridge retry then fail', () => {
     try {
       // Write the connection file after 2 seconds (bridge retries every 1s)
       setTimeout(() => {
-        writeTestConnectionInfo(TEST_PORT, TEST_TOKEN);
+        writeTestConnectionInfo({ port: TEST_PORT, token: TEST_TOKEN });
       }, 2000);
 
       const response = await sendToBridge({
@@ -855,96 +727,6 @@ describe('Auth: bridge retry then fail', () => {
       assert.equal(response.result.delayed, true);
     } finally {
       await new Promise((resolve) => server.close(resolve));
-    }
-  });
-});
-
-
-describe('Bridge attachment dispatch', () => {
-  it('refuses mixed attachments for every mail tool before forwarding to HTTP', async () => {
-    let requests = 0;
-    const server = http.createServer((_req, res) => {
-      requests++;
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }));
-    });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    try {
-      writeTestConnectionInfo(server.address().port, 'a'.repeat(64));
-      const valid = path.join(CONN_DIR, 'report.pdf');
-      const refused = path.join(CONN_DIR, '.env');
-      const missing = path.join(CONN_DIR, 'missing.pdf');
-      fs.writeFileSync(valid, 'safe attachment');
-      for (const name of ['sendMail', 'saveDraft', 'replyToMessage', 'forwardMessage']) {
-        for (const skipReview of [false, true]) {
-          const response = await sendToBridge({
-            jsonrpc: '2.0', id: 1, method: 'tools/call',
-            params: { name, arguments: { attachments: [valid, refused, missing], skipReview } },
-          });
-          assert.equal(response.error?.code, -32602, name);
-          assert.ok(response.error.message.includes(refused), name);
-          assert.ok(response.error.message.includes(missing), name);
-        }
-      }
-      assert.equal(requests, 0);
-    } finally {
-      await new Promise(resolve => server.close(resolve));
-    }
-  });
-
-  it('rejects JSON-encoded attachment strings for every mail tool before HTTP', async () => {
-    let requests = 0;
-    const server = http.createServer((_req, res) => {
-      requests++;
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }));
-    });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    try {
-      writeTestConnectionInfo(server.address().port, 'a'.repeat(64));
-      const file = path.join(CONN_DIR, 'report.txt');
-      fs.writeFileSync(file, 'attachment fixture');
-      for (const name of ['sendMail', 'saveDraft', 'replyToMessage', 'forwardMessage']) {
-        for (const skipReview of [false, true]) {
-          const response = await sendToBridge({
-            jsonrpc: '2.0', id: 1, method: 'tools/call',
-            params: { name, arguments: { attachments: JSON.stringify([file]), skipReview } },
-          });
-          assert.equal(response.error?.code, -32602, name);
-          assert.match(response.error.message, /attachments must be an array/, name);
-        }
-      }
-      assert.equal(requests, 0);
-    } finally {
-      await new Promise(resolve => server.close(resolve));
-    }
-  });
-
-  it('inlines allowed saveDraft paths and applies the existing 18 MiB bridge limit', async () => {
-    const received = [];
-    const server = http.createServer((req, res) => {
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      req.on('end', () => {
-        received.push(JSON.parse(body));
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }));
-      });
-    });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    try {
-      writeTestConnectionInfo(server.address().port, 'a'.repeat(64));
-      const file = path.join(CONN_DIR, 'report.txt');
-      fs.writeFileSync(file, 'draft attachment');
-      const message = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'saveDraft', arguments: { attachments: [file] } } };
-      const response = await sendToBridge(message);
-      assert.ok(response.result);
-      assert.equal(received.length, 1);
-      assert.deepEqual(received[0].params.arguments.attachments, [{
-        name: 'report.txt', contentType: 'text/plain', base64: Buffer.from('draft attachment').toString('base64'),
-      }]);
-      fs.truncateSync(file, 18 * 1024 * 1024 + 1);
-      assert.match((await sendToBridge(message)).error.message, /Attachment too large/);
-      assert.equal(received.length, 1);
-    } finally {
-      await new Promise(resolve => server.close(resolve));
     }
   });
 });

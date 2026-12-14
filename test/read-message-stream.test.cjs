@@ -386,7 +386,6 @@ describe("getMessage error sanitization", () => {
     const result = await getMessage(
       "message-1",
       "folder",
-      false,
       "markdown",
       true,
       false
@@ -407,7 +406,6 @@ describe("getMessage error sanitization", () => {
     const result = await getMessage(
       "message-1",
       "folder",
-      false,
       "markdown",
       true,
       false

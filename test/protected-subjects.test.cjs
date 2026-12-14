@@ -81,6 +81,8 @@ function loadTools({ allowed = false, streamError = null } = {}) {
     Ci: { nsMsgMessageFlags: { Partial: 0x400 } },
     Cr: { NS_BASE_STREAM_CLOSED: "closed" },
     isToolEnabled: () => true,
+    isFolderAccessible: item => item === folder,
+    isVirtualFolder: item => Boolean(item.flags & 0x20),
     Services: {
       prefs: { getBoolPref: (name, fallback) => (name.endsWith(".allowEncryptedMessages") ? allowed : fallback) },
       wm: { getMostRecentWindow: () => ({ document: { getElementById: () => tabmail } }) },
@@ -110,7 +112,7 @@ function loadTools({ allowed = false, streamError = null } = {}) {
     snippet("// BEGIN RAW MIME ATTACHMENT HELPERS", "// END RAW MIME ATTACHMENT HELPERS"),
     snippet("// BEGIN ENCRYPTED MESSAGE GUARD", "// END ENCRYPTED MESSAGE GUARD"),
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
-    snippet("async function displayMessage(", "function isTrashOrDescendant("),
+    snippet("async function displayMessage(", "// BEGIN UPDATE MESSAGE TOOL"),
     snippet("// BEGIN TOOL DISPATCH", "// END TOOL DISPATCH"),
   ].join("\n"), sandbox);
   return {

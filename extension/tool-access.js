@@ -1,46 +1,20 @@
 "use strict";
 
-// Searched isToolEnabled/getToolAccessConfig/onToolChange: they independently
-// interpreted the deny-list. Share effective access between the Experiment and
-// Options, while callers retain each tool's own configured preference.
-// Classic script: loadSubScript binds `this` to its supplied scope; the
-// Options page binds it to the window. No preference or DOM access lives here.
+// The Experiment loads this classic script into a dedicated scope.
 this.ToolAccess = (() => {
-  const dependencies = Object.freeze({
-    dryRunCompose: Object.freeze(["sendMail"]),
-    updateDraft: Object.freeze(["saveDraft"]),
-  });
   // Permanent inventory, not a default for unregistered names. Every later
   // tool needs one introduction entry, even if another tool already blocks it.
-  const baselineRelease = "0.9.3";
+  const baselineRelease = "0.11.0";
   const legacyTools = Object.freeze([
     "listAccounts", "listFolders", "getAccountAccess", "searchMessages", "getMessage",
-    "getMessages", "getRecentMessages", "displayMessage", "sendMail", "replyToMessage",
-    "forwardMessage", "updateMessage", "deleteMessages", "saveDraft", "createFolder",
-    "renameFolder", "moveFolder", "deleteFolder", "emptyTrash", "emptyJunk", "searchContacts",
-    "getContact", "createContact", "updateContact", "deleteContact", "listCalendars",
-    "listEvents", "listCategories", "createEvent", "createTask", "listTasks", "updateTask",
-    "updateEvent", "deleteEvent", "listFilters", "createFilter", "updateFilter",
-    "reorderFilters", "applyFilters", "deleteFilter",
+    "getMessages", "getMessageHeaders", "batchGetMessageHeaders", "searchByThread",
+    "getUnsubscribeInfo", "searchAttachments", "getRecentMessages", "displayMessage",
+    "refreshFolder", "updateMessage", "listVirtualFolders", "listFilters",
+    "searchContacts", "getContact", "listCalendars", "refreshCalendar", "listEvents",
+    "listCategories", "listTasks",
   ]);
-  const introducedIn = Object.freeze({
-    dryRunCompose: "0.10.0",
-    refreshFolder: "0.10.0",
-    refreshCalendar: "0.10.0",
-    getMessageHeaders: "0.10.0",
-    batchGetMessageHeaders: "0.10.0",
-    searchAttachments: "0.10.0",
-    createVirtualFolder: "0.10.0",
-    listVirtualFolders: "0.10.0",
-    deleteVirtualFolder: "0.10.0",
-    searchByThread: "0.11.0",
-    getUnsubscribeInfo: "0.11.0",
-    repairFolder: "0.11.0",
-    updateDraft: "0.11.0",
-  });
+  const introducedIn = Object.freeze({});
   const stateVersion = 1;
-  // Searched version comparisons and preference parsers: none handles our
-  // release catalog or structured tracking record. Keep these pure for VM tests.
   function releaseParts(release) {
     if (typeof release !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(release)) {
       throw new Error("Invalid tool catalog release");
@@ -98,12 +72,8 @@ this.ToolAccess = (() => {
     };
   }
 
-  function isEnabled(name, disabled, undisableable, visiting = new Set()) {
-    if (undisableable.has(name)) return true;
-    if (disabled.includes("__all__") || disabled.includes(name) || visiting.has(name)) return false;
-    const parents = Object.hasOwn(dependencies, name) ? dependencies[name] : [];
-    const next = new Set(visiting).add(name);
-    return parents.every(parent => isEnabled(parent, disabled, undisableable, next));
+  function isEnabled(name, disabled, undisableable) {
+    return undisableable.has(name) || (!disabled.includes("__all__") && !disabled.includes(name));
   }
-  return Object.freeze({ dependencies, isEnabled, legacyTools, introducedIn, compareReleases, parseState, considerTools });
+  return Object.freeze({ isEnabled, legacyTools, introducedIn, compareReleases, parseState, considerTools });
 })();

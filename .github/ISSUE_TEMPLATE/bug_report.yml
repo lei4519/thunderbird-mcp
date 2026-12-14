@@ -1,16 +1,16 @@
 name: Bug report
-description: Report a reproducible problem with Thunderbird MCP.
+description: Report a reproducible problem with Thunderbird MCP Slim.
 body:
   - type: markdown
     attributes:
       value: |
-        For security issues, use [private vulnerability reporting](https://github.com/TKasperczyk/thunderbird-mcp/security/advisories/new).
+        Do not post security issues here. See [the fork's security policy](https://github.com/lei4519/thunderbird-mcp/blob/main/SECURITY.md).
         Remove auth tokens, email contents, addresses, and other private data from anything you share here.
   - type: input
     id: addon-version
     attributes:
       label: Add-on version
-      description: Include the build shown in Thunderbird MCP Options, if available.
+      description: Include the build shown in Thunderbird MCP Slim Options, if available.
     validations:
       required: true
   - type: input
@@ -40,8 +40,8 @@ body:
       label: Connection method
       options:
         - Node.js bridge (stdio)
-        - Direct HTTP
-        - Both
+        - Node.js bridge over SSH (stdio)
+        - Local HTTP
         - Unsure
     validations:
       required: true

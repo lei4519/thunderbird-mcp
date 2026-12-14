@@ -107,7 +107,6 @@ describe("raw message read safety: strict classification is authoritative", () =
   it("keeps the S4 strict decision unknown after a read becomes clear", () => {
     assertFallback(unusual, "clear");
     assert.equal(api.classifyRawMessageEncryption(unusual, 0, { signedRaw: true, rejectTruncatedHtml: true }), "unknown");
-    assert.equal(api.checkSignedRawMessage(null, { raw: unusual }).state, "unknown");
   });
 
   it("uses no MIME tree or header parser during tier 2", () => {

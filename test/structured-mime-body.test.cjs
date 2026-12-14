@@ -10,7 +10,7 @@ function loadExtractFormattedBody() {
   const apiPath = path.resolve(__dirname, "../extension/mcp_server/api.js");
   const source = fs.readFileSync(apiPath, "utf8");
   const start = source.indexOf("function extractBodyContent(");
-  const end = source.indexOf("function formatBodyHtml(", start);
+  const end = source.indexOf("// END MESSAGE TEXT CONVERSION", start);
   const sanitizeStart = source.indexOf("// BEGIN MCP TEXT SANITIZATION");
   const sanitizeEnd = source.indexOf("// END MCP TEXT SANITIZATION");
   assert.ok(sanitizeStart >= 0 && sanitizeEnd > sanitizeStart, "text sanitization markers missing");

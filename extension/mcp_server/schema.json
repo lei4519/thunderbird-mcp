@@ -18,13 +18,6 @@
         "parameters": []
       },
       {
-        "name": "getCurrentAuthToken",
-        "type": "function",
-        "async": true,
-        "description": "Get the auth token currently used by the running MCP server",
-        "parameters": []
-      },
-      {
         "name": "getAccountAccessConfig",
         "type": "function",
         "async": true,
@@ -72,87 +65,7 @@
             "name": "allowedAccountIds",
             "type": "array",
             "items": { "type": "string" },
-            "description": "Array of account IDs to allow. Empty array means all accounts."
-          }
-        ]
-      },
-      {
-        "name": "getBlockSkipReview",
-        "type": "function",
-        "async": true,
-        "description": "Get the Block skipReview preference. It defaults to true, blocks direct mail sends and task creation without review, blocks adding attendees, and makes meetings with other attendees read-only through MCP. Attendee-free event creation without review has a separate opt-in.",
-        "parameters": []
-      },
-      {
-        "name": "setBlockSkipReview",
-        "type": "function",
-        "async": true,
-        "description": "Set whether skipReview and adding calendar attendees are blocked, and meetings with other attendees are read-only through MCP. Defaults to true; explicitly set false to permit these writes.",
-        "parameters": [
-          {
-            "name": "blockSkipReview",
-            "type": "boolean",
-            "description": "When true (the default), sendMail, replyToMessage, forwardMessage, and createTask reject skipReview=true. createEvent requires review unless the separate attendee-free opt-in applies. Adding event attendees is blocked; updateEvent and deleteEvent reject all writes to events with attendees other than the calendar user, including series/occurrence updates and deletions with attendees omitted, because calendar servers can email invitations, updates, or cancellations without review. Set false explicitly to permit these actions."
-          }
-        ]
-      },
-      {
-        "name": "getAllowSkipReviewAttendeeFreeEvents",
-        "type": "function",
-        "async": true,
-        "description": "Get whether attendee-free createEvent calls may use skipReview while Block skipReview is on. Defaults to false.",
-        "parameters": []
-      },
-      {
-        "name": "setAllowSkipReviewAttendeeFreeEvents",
-        "type": "function",
-        "async": true,
-        "description": "Set the user-only opt-in for creating attendee-free events without review while Block skipReview is on.",
-        "parameters": [
-          {
-            "name": "allowSkipReviewAttendeeFreeEvents",
-            "type": "boolean",
-            "description": "Set true to permit skipReview for createEvent only when attendees is omitted, null, or empty. Defaults to false."
-          }
-        ]
-      },
-      {
-        "name": "getAllowFilterSendActions",
-        "type": "function",
-        "async": true,
-        "description": "Get whether MCP may create, update, or manually run filters with automatic Forward/Reply actions. Defaults to false; this setting is independent of Block skipReview.",
-        "parameters": []
-      },
-      {
-        "name": "setAllowFilterSendActions",
-        "type": "function",
-        "async": true,
-        "description": "Set the user-only permission for automatic Forward/Reply filter actions. Turning it off does not disable saved Thunderbird filters.",
-        "parameters": [
-          {
-            "name": "allowFilterSendActions",
-            "type": "boolean",
-            "description": "Set true explicitly to allow MCP to create, update, and manually run filters that send without a compose review window. Defaults to false; disabling or deleting a sending rule remains available. Custom add-on actions remain unsupported."
-          }
-        ]
-      },
-      {
-        "name": "getAllowContactWrites",
-        "type": "function",
-        "async": true,
-        "description": "Get whether MCP may create, update, or delete address book contacts. Defaults to false; this setting is independent of the address book access setting.",
-        "parameters": []
-      },
-      {
-        "name": "setAllowContactWrites",
-        "type": "function",
-        "async": true,
-        "description": "Set the user-only permission for contact writes (createContact, updateContact, deleteContact).",
-        "parameters": [
-          {
-            "name": "allowContactWrites",
-            "type": "boolean",
-            "description": "Set true explicitly to allow MCP to create, update, and delete contacts in any address book it can access. Defaults to false."
+            "description": "Only these account IDs are allowed. An empty array blocks all mail accounts."
           }
         ]
       },
@@ -177,73 +90,12 @@
           {
             "name": "allowAllCalendars",
             "type": "boolean",
-            "description": "Allow all calendars when mail account restrictions are active. Defaults to false."
+            "description": "Allow all calendars independently of the mail account selection. Defaults to false."
           },
           {
             "name": "allowAllAddressBooks",
             "type": "boolean",
-            "description": "Allow all address books when mail account restrictions are active. Defaults to false."
-          }
-        ]
-      },
-      {
-        "name": "getStableAuthToken",
-        "type": "function",
-        "async": true,
-        "description": "Get the stored stable auth token preference",
-        "parameters": []
-      },
-      {
-        "name": "setStableAuthToken",
-        "type": "function",
-        "async": true,
-        "description": "Set the stored stable auth token preference",
-        "parameters": [
-          {
-            "name": "stableAuthToken",
-            "type": "string",
-            "description": "Stable token to reuse across MCP server starts. Empty string clears the preference and restores per-startup rotation."
-          }
-        ]
-      },
-      {
-        "name": "generateAuthToken",
-        "type": "function",
-        "async": true,
-        "description": "Generate a fresh auth token string",
-        "parameters": []
-      },
-      {
-        "name": "getListenAll",
-        "type": "function",
-        "async": true,
-        "description": "Get whether the server listens on all network interfaces",
-        "parameters": []
-      },
-      {
-        "name": "setListenAll",
-        "type": "function",
-        "async": true,
-        "description": "Set whether the server listens on all network interfaces. When enabled, the server is accessible from other machines on your network (e.g. WSL, Docker) over plain HTTP. Warning: the authentication token and mail content travel in clear text on the LAN.",
-        "parameters": [
-          {
-            "name": "listenAll",
-            "type": "boolean",
-            "description": "When true, server binds to 0.0.0.0 instead of 127.0.0.1. Server will be restarted."
-          }
-        ]
-      },
-      {
-        "name": "setSendLaterInfo",
-        "type": "function",
-        "async": true,
-        "description": "Record Send Later readiness from a bounded background refresh, or clear it when unavailable. Called only by the background script; not exposed over MCP.",
-        "parameters": [
-          {
-            "name": "info",
-            "type": "any",
-            "optional": true,
-            "description": "{ uuid, checkedAt, sendDrafts, sendUnsentMsgs, checkTimePref }, or null. checkedAt is the refresh start time in Unix milliseconds; snapshots older than three minutes cannot schedule delivery."
+            "description": "Allow all address books independently of the mail account selection. Defaults to false."
           }
         ]
       }

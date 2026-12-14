@@ -125,7 +125,7 @@ describe("httpd request framing over real Connection/Response/error pages", () =
     assertRejected(createHttpdHarness(), requestHead("Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"), 501);
   });
 
-  for (const mode of ["loopback", "listenAll"]) {
+  for (const mode of ["loopback"]) {
     for (const host of ["localhost:65536", "localhost:99999", "[::1]:99999", "proxy.example:99999", `bad host:${HTTPD_PORT}`]) {
       it(`answers bad Host ${host} with 400 and keeps ${mode} listening`, () => {
         assertRejected(createHttpdHarness({ mode }), requestHead("", { host }), 400);
@@ -351,7 +351,7 @@ describe("httpd unexpected failures stay connection-local", () => {
 });
 
 describe("httpd to the production MCP HTTP handler", () => {
-  for (const mode of ["loopback", "listenAll"]) {
+  for (const mode of ["loopback"]) {
     for (const version of ["1.0", "1.1"]) {
       it(`validates supplied Host independently of authenticated HTTP/${version} authority (${mode})`, () => {
         const harness = createHttpdHarness({ mode });
@@ -406,7 +406,7 @@ describe("httpd to the production MCP HTTP handler", () => {
       const token = "httpd-test-token";
       installMcpHandler(harness, token);
       const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: "Zażółć 📬", method: "resources/list" }));
-      const host = mode === "listenAll" ? "proxy.example:443" : HOST;
+      const host = HOST;
       const unauthenticated = harness.request(Buffer.concat([
         Buffer.from(requestHead(`Content-Length: ${body.length}\r\n`, { host })), body,
       ]));

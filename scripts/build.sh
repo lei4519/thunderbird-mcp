@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the Thunderbird MCP extension
+# Build the Thunderbird MCP Slim extension
 
 set -euo pipefail
 
@@ -9,7 +9,7 @@ EXTENSION_DIR="$PROJECT_DIR/extension"
 DIST_DIR="$PROJECT_DIR/dist"
 PACKAGE_JSON="$PROJECT_DIR/package.json"
 
-echo "Building Thunderbird MCP extension..."
+echo "Building Thunderbird MCP Slim extension..."
 
 if command -v node > /dev/null 2>&1; then
   PACKAGE_VERSION=$(node -e "
@@ -37,9 +37,6 @@ fi
 # Create dist directory
 mkdir -p "$DIST_DIR"
 
-# Remove old XPI to ensure a clean build
-rm -f "$DIST_DIR/thunderbird-mcp.xpi"
-
 # Stamp build version info (git-describe + timestamp) into buildinfo.json
 VERSION="unknown"
 if git -C "$PROJECT_DIR" describe --tags --always > /dev/null 2>&1; then
@@ -52,7 +49,7 @@ if ! git -C "$PROJECT_DIR" diff --quiet 2>/dev/null || ! git -C "$PROJECT_DIR" d
   VERSION="${VERSION}+dirty"
 fi
 if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
-  # The Ubuntu release job supplies the commit time so reruns produce the same XPI.
+  # Use a fixed timestamp for reproducible builds with GNU date and touch.
   export TZ=UTC
   BUILT_AT=$(date -u -d "@$SOURCE_DATE_EPOCH" +"%Y-%m-%dT%H:%M:%SZ")
 else
@@ -75,6 +72,9 @@ else
   rm -f "$EXTENSION_DIR/manifest.json.bak"
 fi
 echo "Manifest version: $PACKAGE_VERSION"
+
+# Remove old XPI to ensure a clean build
+rm -f "$DIST_DIR/thunderbird-mcp.xpi"
 
 # Package extension
 cd "$EXTENSION_DIR"

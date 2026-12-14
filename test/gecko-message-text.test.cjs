@@ -224,7 +224,7 @@ test("real Gecko Experiment globals and message text conversion", {
     "--marionette", "--remote-allow-system-access",
   ], {
     detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, MOZ_HEADLESS: "1" },
+    env: { ...process.env, MOZ_HEADLESS: "1", MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: "1" },
   });
   let log = "";
   const port = await new Promise((resolve, reject) => {

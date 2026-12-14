@@ -216,7 +216,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     source.slice(keywordStart, keywordEnd + 3),
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
     snippet("function isFolderAccessible(", "function toColumnarTable("),
-    snippet("function getUserTags(", "// BEGIN OUTBOUND ATTACHMENT CONVERSION"),
+    snippet("function getUserTags(", "// BEGIN MESSAGE TEXT CONVERSION"),
     snippet("function openFolder(", "// BEGIN MESSAGE SEARCH"),
     snippet("// BEGIN MESSAGE SEARCH", "// END MESSAGE SEARCH"),
     snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
@@ -1228,10 +1228,12 @@ describe("searchMessages cooperative count finalization", () => {
     assert.equal(privateFolder.stats.databaseReads, 1, "no database is opened after revocation");
   });
 
-  it("preserves unrestricted account access when the configured allow-list is empty", async () => {
+  it("blocks all counts when the configured allow-list is empty", async () => {
     const h = makeHarness();
     h.runtime.getAllowedAccountIds = () => [];
-    assert.deepEqual(await h.finishCount(collectedRows(h.roots[0])), { count: 3 });
+    const result = await h.finishCount(collectedRows(h.roots[0]));
+    assert.equal(result.count, 0);
+    assert.equal(result.truncated, true);
   });
 
   for (const dedupByMessageId of [true, false]) it(`respects dedupByMessageId=${dedupByMessageId} before validation`, async () => {

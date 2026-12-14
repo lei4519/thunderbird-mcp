@@ -2,23 +2,15 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-const { loadPreflight } = require("./direct-send-preflight.test.cjs");
+const { CLEAR, loadRead } = require("./helpers/message-read-runtime.cjs");
 
-const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 const CAP = 50 * 1024 * 1024;
 const TIME = 120000;
-const CLEAR = "Content-Type: text/plain\r\n\r\nvisible";
 const ENCRYPTED = "Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\nYWJj";
 const UNKNOWN = "Content-Type: text/plain\r\nContent-Type: application/pkcs7-mime\r\n\r\nopaque";
 const IMAGE_MIME = { contentType: "multipart/related", parts: [
   { contentType: "text/plain", body: "visible" },
   { contentType: "image/png", partName: "1.2", size: 3 },
-] };
-const ATTACHMENT_MIME = { contentType: "text/plain", body: "visible", allUserAttachments: [
-  { name: "a.txt", contentType: "text/plain", size: 3, url: "mailbox://fixture?part=1.2" },
 ] };
 const RAW_PARTS = [
   'Content-Type: multipart/related; boundary="b"', "", "--b", CLEAR,
@@ -26,137 +18,17 @@ const RAW_PARTS = [
   "Content-Transfer-Encoding: base64", "", "YWJj", "--b--", "",
 ].join("\r\n");
 
-function snippet(name) {
-  const start = source.indexOf(`// BEGIN ${name}`);
-  const end = source.indexOf(`// END ${name}`, start);
-  assert.ok(start >= 0 && end > start, `Missing production marker: ${name}`);
-  return source.slice(start, end);
-}
-
-// Searched existing VM/stream/timer fixtures: reuse loadPreflight's real raw
-// reader and controllable native callbacks. Only part-channel/file/UI stubs
-// are added here, following privacy-messages' in-memory file stub.
-function loadRead(options = {}) {
-  const h = loadPreflight({ raw: CLEAR, ...options });
-  const { api, calls } = h;
-  const access = { allowed: options.allowed === true, account: true, disabled: new Set() };
-  Object.assign(calls, { parts: [], copies: [], files: [], dirs: 0, writes: 0, displayed: 0, logs: [] });
-  const originalFind = api.findMessage;
-  api.findMessage = (...args) => access.account ? originalFind(...args) : { error: "Account access denied" };
-  api.readLocatedMessage = location => access.account ? originalFind(location.id) : { error: "Account access denied" };
-  api.isToolEnabled = name => !access.disabled.has(name);
-  api.isPrivacyOptInEnabled = () => access.allowed;
-  api.getUserTags = () => [];
-  api.getConfiguredGetMessagesLimit = () => 20;
-  api.console = { error: (...args) => calls.logs.push(args) };
-  const importModule = api.ChromeUtils.importESModule;
-  const display = { header: null };
-  const messageBrowser = { contentWindow: { get gMessage() { return display.header; } } };
-  const document = { getElementById: id => id === "messageBrowser" ? messageBrowser : tabmail };
-  const requestDisplay = hdr => {
-    calls.displayed++;
-    if (!options.deferDisplay) display.header = hdr;
-  };
-  const tabmail = {
-    tabInfo: [{ chromeBrowser: { contentWindow: { messageBrowser } } }],
-    openTab(name, { msgHdr }) {
-      requestDisplay(msgHdr);
-      const tab = { mode: { name }, get message() { return display.header; } };
-      this.tabInfo.push(tab);
-      return tab;
-    },
-  };
-  api.ChromeUtils.importESModule = url => url.includes("MailUtils") ? {
-    MailUtils: {
-      displayMessageInFolderTab: requestDisplay,
-      openMessageInNewWindow(hdr) {
-        requestDisplay(hdr);
-        return { document };
-      },
-    },
-  } : importModule(url);
-  const messageService = api.MailServices.messageServiceFromURI;
-  api.MailServices.messageServiceFromURI = uri => ({ ...messageService(uri), getUrlForUri: () => ({ spec: "mailbox://fixture" }) });
-  api.Services.wm = { getMostRecentWindow: () => ({ document }) };
-  api.refreshTimer = (ms, notify) => {
-    display.poll = () => { h.clock.now += ms; notify(); };
-    return { cancel() {} };
-  };
-  h.display = display;
-  h.hdr = originalFind().msgHdr;
-  h.hdr.folder.URI = "mailbox://fixture/folder";
-  h.hdr.messageKey = 1;
-  api.Services.dirsvc = { get: () => file("/tmp/mock") };
-  api.Ci.nsIFile = { DIRECTORY_TYPE: 1, NORMAL_FILE_TYPE: 0 };
-  function file(filePath) {
-    return {
-      path: filePath, fileSize: 0, removed: false,
-      clone() { return file(this.path); },
-      append(name) { this.path += "/" + name; },
-      create() { calls.dirs++; },
-      createUnique() { calls.files.push(this); },
-      remove() { this.removed = true; },
-    };
-  }
-  api.Cc["@mozilla.org/network/file-output-stream;1"] = { createInstance: () => ({
-    init(target) { this.file = target; }, close() {},
-  }) };
-  api.Cc["@mozilla.org/binaryoutputstream;1"] = { createInstance: () => ({
-    setOutputStream(stream) { this.stream = stream; },
-    writeByteArray(_bytes, length) { calls.writes++; this.stream.file.fileSize = length; }, close() {},
-  }) };
-  api.NetUtil.newChannel = ({ uri }) => ({ uri, cancelled: 0, cancel() { this.cancelled++; } });
-  api.NetUtil.asyncFetch = (channel, callback) => {
-    const entry = { channel, callback, closes: 0 };
-    entry.deliver = (bytes = "abc", status = 0) => {
-      let offset = 0;
-      const stream = {
-        available: () => bytes.length - offset,
-        read(n) { const value = bytes.slice(offset, offset + n); offset += value.length; return value; },
-        close() { entry.closes++; },
-      };
-      callback(stream, status);
-    };
-    calls.parts.push(entry);
-    if (!options.deferParts) entry.deliver(options.partBytes ?? "abc");
-  };
-  api.NetUtil.asyncCopy = (input, output, callback) => {
-    const entry = { cancelled: 0, cancel() { this.cancelled++; } };
-    entry.deliver = () => {
-      output.file.fileSize = input.available();
-      callback(0);
-    };
-    calls.copies.push(entry);
-    if (!options.deferCopy) entry.deliver();
-    return entry;
-  };
-  // loadPreflight already loads text sanitization and inline-image helpers for
-  // the integrated compose-size guard. Extend that VM without redeclaring them.
-  vm.runInContext([
-    snippet("MESSAGE READ TOOLS"),
-    source.slice(source.indexOf("async function displayMessage("), source.indexOf("function getRecentMessages(")),
-  ].join("\n"), api);
-  h.access = access;
-  h.get = (args = {}) => api.getMessage("original@example.test", "folder", args.save, "text", args.raw, args.inline);
-  h.batch = (count, raw = false) => api.getMessages(Array.from({ length: count }, (_, i) => ({ messageId: "message-" + i, folderPath: "folder" })), false, "text", raw);
-  return h;
-}
-
-async function flush() { for (let i = 0; i < 8; i++) await Promise.resolve(); }
+function flush() { return new Promise(setImmediate); }
 
 function assertNoEffects(h) {
   assert.equal(h.calls.mime.length, 0);
   assert.equal(h.calls.parts.length, 0);
-  assert.equal(h.calls.files.length, 0);
-  assert.equal(h.calls.dirs, 0);
   assert.equal(h.calls.displayed, 0);
-  assert.equal(h.calls.reviews, 0);
-  assert.equal(h.calls.sends, 0);
 }
 
 function revoke(h, kind) {
   if (kind === "opt-in") h.access.allowed = false;
-  if (kind === "tool") for (const name of ["getMessage", "getMessages", "displayMessage", "replyToMessage", "forwardMessage"]) h.access.disabled.add(name);
+  if (kind === "tool") for (const name of ["getMessage", "getMessages", "displayMessage"]) h.access.disabled.add(name);
   if (kind === "account") h.access.account = false;
 }
 
@@ -164,7 +36,9 @@ function assertRevoked(result, kind) {
   if (kind === "opt-in") assert.equal(result.encryptedContentWithheld, true);
   else assert.match(result.error, /disabled|access denied/);
   assert.equal(result.rawSource, undefined);
-  assert.equal(result.subject === "Original", false);
+  assert.notEqual(result.subject, "Original");
+  assert.notEqual(result.body, "visible");
+  assert.equal(result.inlineImageContent, undefined);
 }
 
 describe("complete raw snapshot gate", () => {
@@ -172,7 +46,7 @@ describe("complete raw snapshot gate", () => {
     for (const rawSource of [false, true]) {
       it(`withholds ${state} before native work, rawSource=${rawSource}`, async () => {
         const h = loadRead({ raw, mime: { get contentType() { return assert.fail("No MIME inspection"); } } });
-        const result = await h.get({ raw: rawSource, save: true, inline: true });
+        const result = await h.get({ raw: rawSource, inline: true });
         assert.equal(result.encryptedContentWithheld, true);
         if (state === "unknown") assert.match(result.body, /could not be determined/);
         else assert.doesNotMatch(result.body, /could not be determined/);
@@ -185,12 +59,12 @@ describe("complete raw snapshot gate", () => {
     ["HTML character references", "text/html", "<pre>&#45;&#45;&#45;&#45;&#45;BEGIN PGP MESSAGE&#45;&#45;&#45;&#45;&#45;</pre>"],
     ["stateful charset escapes", "text/plain; charset=iso-2022-jp", "-----BEGIN P\x1b(BGP MESSAGE-----"],
   ]) {
-    it(`withholds ${name} before Gloda, parts, exports or display UI`, async () => {
+    it(`withholds ${name} before Gloda, parts or display UI`, async () => {
       const raw = `Content-Type: ${type}\r\nContent-Transfer-Encoding: base64\r\n\r\n` +
         Buffer.from(body).toString("base64").split("").join("!");
       const h = loadRead({ raw });
       for (const rawSource of [false, true]) {
-        assert.equal((await h.get({ raw: rawSource, save: true, inline: true })).encryptedContentWithheld, true);
+        assert.equal((await h.get({ raw: rawSource, inline: true })).encryptedContentWithheld, true);
         assert.ok((await h.batch(2, rawSource)).messages.every(item => item.encryptedContentWithheld));
       }
       for (const mode of ["3pane", "tab", "window"]) {
@@ -211,7 +85,7 @@ describe("complete raw snapshot gate", () => {
     } };
     const h = loadRead({ raw, DOMParser });
     assert.equal(h.api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "unknown");
-    assert.equal((await h.get({ save: true, inline: true })).encryptedContentWithheld, true);
+    assert.equal((await h.get({ inline: true })).encryptedContentWithheld, true);
     assert.equal((await h.get({ raw: true })).encryptedContentWithheld, true);
     assert.match((await h.api.displayMessage("original@example.test", "folder", "3pane")).error, /Encrypted messages cannot be displayed/);
     assertNoEffects(h);
@@ -258,19 +132,20 @@ describe("complete raw snapshot gate", () => {
     assert.equal(h.calls.mime[0].examineEncryptedParts, false);
     assert.equal(h.calls.rawOpenAttempts, 1);
   });
-  it("reuses the snapshot for CID metadata and attachment recovery", async () => {
-    const h = loadRead({ raw: RAW_PARTS, mime: IMAGE_MIME, partBytes: "" });
-    const result = await h.get({ inline: true, save: true });
+  it("reuses the snapshot for CID metadata and includes the inline image", async () => {
+    const h = loadRead({ raw: RAW_PARTS, mime: IMAGE_MIME });
+    const result = await h.get({ inline: true });
     assert.equal(result.error, undefined);
     assert.equal(result.attachments[0].contentId, "image@example.test");
-    assert.equal(result.attachments[0].error, undefined);
+    assert.equal(result.attachments[0].mcpImage.status, "included");
+    assert.equal(h.api.buildToolResultContent(result)[1].data, "YWJj");
     assert.equal(h.calls.rawOpenAttempts, 1);
-    assert.equal(h.calls.writes, 1, "wrong-size part recovers from the original snapshot");
+    assert.equal(h.calls.parts[0].closes, 1);
   });
-  it("S4 ignores a readable non-Offline prefix and refuses the complete protected original", async () => {
+  it("ignores a clear non-Offline prefix and withholds the complete protected message", async () => {
     const h = loadRead({ serverType: "imap", offline: false, raw: CLEAR, fetchChunks: [ENCRYPTED] });
-    const result = await h.run("replyToMessage");
-    assert.match(result.error, /encrypted messages is blocked/);
+    const result = await h.get({ inline: true });
+    assert.equal(result.encryptedContentWithheld, true);
     assert.equal(h.calls.rawOpenAttempts, 0);
     assert.equal(h.calls.rawFetches.length, 1);
     assertNoEffects(h);
@@ -302,7 +177,6 @@ describe("shared raw transport bounds", () => {
   });
   it("refuses a Partial local copy before opening its stream", async () => {
     const h = loadRead({ serverType: "pop3", raw: CLEAR });
-    h.api.Ci.nsMsgMessageFlags.Partial = 0x400;
     const hdr = h.api.findMessage().msgHdr;
     hdr.flags |= h.api.Ci.nsMsgMessageFlags.Partial;
     await assert.rejects(h.api.readCompleteRawMessage(hdr, { allowDownload: false }), /Complete local message unavailable/);
@@ -314,7 +188,6 @@ describe("shared raw transport bounds", () => {
     const h = loadRead({ serverType: "imap", offline: true, raw: CLEAR.slice(0, -4), fetchChunks: [CLEAR] });
     const { api, calls } = h;
     const flags = api.Ci.nsMsgMessageFlags;
-    flags.Partial = 0x400;
     const hdr = api.findMessage().msgHdr;
     hdr.flags = flags.Offline | flags.Partial;
     await assert.rejects(api.readCompleteRawMessage(hdr, { allowDownload: false }), /Complete local message unavailable/);
@@ -401,22 +274,21 @@ describe("shared raw transport bounds", () => {
 });
 
 describe("whole read deadline and late native callbacks", () => {
-  for (const stage of ["mime", "inline", "attachment fetch", "attachment copy"]) {
+  for (const stage of ["mime", "inline"]) {
     it(`settles and cancels a stalled ${stage}`, async () => {
-      const h = loadRead({ mime: stage === "inline" ? IMAGE_MIME : ATTACHMENT_MIME,
-        deferMime: stage === "mime", deferParts: stage === "inline" || stage === "attachment fetch", deferCopy: stage === "attachment copy" });
-      const promise = h.get({ inline: stage === "inline", save: stage.startsWith("attachment") });
+      const h = loadRead({ mime: IMAGE_MIME, deferMime: stage === "mime", deferParts: stage === "inline" });
+      const promise = h.get({ inline: true });
       await flush();
       h.clock.now += TIME;
       h.calls.timers[0].callback.notify();
       assert.match((await promise).error, /deadline exceeded/);
       if (stage === "mime") h.calls.deliverMime({ get body() { return assert.fail("Late MIME must not be inspected"); } });
-      else if (stage === "attachment copy") h.calls.copies[0].deliver();
       else h.calls.parts[0].deliver();
       await flush();
-      if (stage !== "mime") assert.equal(h.calls.parts[0].channel.cancelled, 1);
-      if (stage === "attachment copy") assert.equal(h.calls.copies[0].cancelled, 1);
-      assert.ok(h.calls.files.every(file => file.removed));
+      if (stage === "inline") {
+        assert.equal(h.calls.parts[0].channel.cancelled, 1);
+        assert.equal(h.calls.parts[0].closes, 1);
+      } else assert.equal(h.calls.parts.length, 0);
       assert.ok(h.calls.timers.every(timer => timer.cancelled));
     });
   }
@@ -438,24 +310,26 @@ describe("whole read deadline and late native callbacks", () => {
 
 describe("message read revocation at asynchronous boundaries", () => {
   for (const kind of ["tool", "account", "opt-in"]) {
-    for (const stage of ["raw", "mime", "inline", "inline resume", "attachment fetch", "attachment copy", "attachment resume"]) {
+    for (const stage of ["raw", "mime", "inline", "inline resume"]) {
       it(`${kind} revoked during ${stage} prevents disclosure and further work`, async () => {
-        const inline = stage.startsWith("inline") || stage === "attachment resume";
-        const save = stage.startsWith("attachment");
-        const h = loadRead({ raw: ENCRYPTED, allowed: true, mime: inline ? IMAGE_MIME : ATTACHMENT_MIME,
-          deferMime: stage === "mime", deferParts: stage === "inline" || stage === "inline resume" || stage === "attachment fetch", deferCopy: stage === "attachment copy" || stage === "attachment resume" });
-        const promise = h.get({ inline, save, raw: stage === "raw" });
-        if (stage !== "raw") await flush();
+        const inline = stage.startsWith("inline");
+        const h = loadRead({ raw: ENCRYPTED, allowed: true, mime: IMAGE_MIME,
+          uncached: stage === "raw", deferFetch: stage === "raw", deferMime: stage === "mime", deferParts: inline });
+        const promise = h.get({ inline: true, raw: stage === "raw" });
+        await flush();
+        if (stage === "raw") {
+          h.calls.startFetch();
+          h.calls.deliverRaw(ENCRYPTED);
+          h.calls.stopFetch();
+        }
         if (stage === "inline resume") h.calls.parts[0].deliver();
-        if (stage === "attachment resume") h.calls.copies[0].deliver();
         revoke(h, kind);
         if (stage === "mime") h.calls.deliverMime({ get body() { return assert.fail("Revoked MIME must not be inspected"); } });
-        if (stage === "inline" || stage === "attachment fetch") h.calls.parts[0].deliver();
-        if (stage === "attachment copy") h.calls.copies[0].deliver();
+        if (stage === "inline") h.calls.parts[0].deliver();
         assertRevoked(await promise, kind);
-        assert.ok(h.calls.files.every(file => file.removed));
         if (stage === "raw") assertNoEffects(h);
-        if (stage === "attachment resume") assert.equal(h.calls.parts.length, 1, "no inline fetch after attachment await");
+        if (stage === "mime") assert.equal(h.calls.parts.length, 0);
+        if (inline) assert.equal(h.calls.parts[0].closes, 1);
       });
     }
   }
@@ -558,7 +432,7 @@ describe("batch deadline, output budgets, and current permissions", () => {
   }
 });
 
-describe("display and automatic draft entrypoints", () => {
+describe("message display", () => {
   for (const mode of ["3pane", "tab", "window"]) {
     it(`reads back the requested message before confirming display in ${mode}`, async () => {
       const h = loadRead({ deferDisplay: true });
@@ -614,35 +488,15 @@ describe("display and automatic draft entrypoints", () => {
   }
   for (const kind of ["tool", "account", "opt-in"]) {
     it(`rechecks ${kind} after display raw retrieval`, async () => {
-      const h = loadRead({ raw: ENCRYPTED, allowed: true });
+      const h = loadRead({ raw: ENCRYPTED, allowed: true, uncached: true, deferFetch: true });
       const promise = h.api.displayMessage("original@example.test", "folder");
+      await flush();
+      h.calls.startFetch();
+      h.calls.deliverRaw(ENCRYPTED);
+      h.calls.stopFetch();
       revoke(h, kind);
       assert.match((await promise).error, /disabled|access denied|Encrypted messages cannot be displayed/);
       assertNoEffects(h);
     });
   }
-  for (const raw of [ENCRYPTED, UNKNOWN]) {
-    for (const allowed of [false, true]) {
-      it(`refuses protected/unknown draft regardless of read opt-in=${allowed}, ${raw.slice(14, 30)}`, async () => {
-        const h = loadRead({ raw, allowed });
-        const result = await h.api.replyToMessage("original@example.test", "folder", "reply", false, false,
-          undefined, undefined, undefined, undefined, undefined, false, true);
-        assert.match(result.error, /Automatic drafting.*blocked/);
-        assert.doesNotMatch(result.error, /enable.*read encrypted/i);
-        assertNoEffects(h);
-        assert.deepEqual(h.calls.created, { params: 0, fields: 0, compose: 0, sender: 0 });
-      });
-    }
-  }
-  it("rechecks saveDraft permission before continuing preflight", async () => {
-    const h = loadRead({ deferMime: true });
-    const promise = h.api.replyToMessage("original@example.test", "folder", "reply", false, false,
-      undefined, undefined, undefined, undefined, undefined, false, true);
-    await flush();
-    h.access.disabled.add("saveDraft");
-    h.calls.deliverMime({ contentType: "text/plain", body: "original" });
-    assert.match((await promise).error, /saveDraft tool/);
-    assert.equal(h.calls.reviews, 0);
-    assert.equal(h.calls.created.params, 0);
-  });
 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Build the Thunderbird MCP extension XPI (cross-platform, no external deps).
+ * Build the Thunderbird MCP Slim extension XPI (cross-platform, no external deps).
  */
 const fs = require('fs');
 const path = require('path');

@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { ReadableStream } = require("node:stream/web");
 const vm = require("node:vm");
+const { loadToolSchema } = require("./tool-schema.cjs");
 
 const source = fs.readFileSync(path.resolve(__dirname, "../../extension/mcp_server/api.js"), "utf8");
 const CALENDAR_FILTERS = Object.freeze({
@@ -23,9 +24,6 @@ const CALENDAR_ALARM_RELATIONS = Object.freeze({
   ALARM_RELATED_END: 2,
 });
 
-// Reuse the production-marker/VM pattern from privacy-access.test.cjs. Only
-// Thunderbird objects are mocked; handlers, schemas and preference gates run
-// from api.js rather than from copies of their implementation.
 function snippet(startMarker, endMarker) {
   const start = source.indexOf(startMarker);
   const end = source.indexOf(endMarker, start + startMarker.length);
@@ -54,42 +52,15 @@ class CalendarDate {
     this.isDate = false;
   }
 
-  resetTo(year, month, day, hour, minute, second, timezone) {
-    this.nativeTime = Date.UTC(year, month, day, hour, minute, second) * 1000;
-    this.timezone = timezone;
-  }
-
   compare(other) { return Math.sign(this.nativeTime - other.nativeTime); }
   clone() { return Object.assign(new CalendarDate(), this); }
   subtractDate(other) { return new CalendarDuration((this.nativeTime - other.nativeTime) / 1000000); }
   addDuration(duration) { this.nativeTime += duration.inSeconds * 1000000; }
-  get year() { return new Date(this.nativeTime / 1000).getUTCFullYear(); }
-  get month() { return new Date(this.nativeTime / 1000).getUTCMonth(); }
-  get day() { return new Date(this.nativeTime / 1000).getUTCDate(); }
-  set day(day) {
-    const date = new Date(this.nativeTime / 1000);
-    date.setUTCDate(day);
-    this.nativeTime = date.getTime() * 1000;
-  }
   get second() { return new Date(this.nativeTime / 1000).getUTCSeconds(); }
   set second(second) {
     const date = new Date(this.nativeTime / 1000);
     date.setUTCSeconds(second);
     this.nativeTime = date.getTime() * 1000;
-  }
-}
-
-class CalendarAttendee {
-  constructor(fields = {}) { Object.assign(this, fields); }
-  getProperty(name) { return this._properties?.get(name) ?? null; }
-  setProperty(name, value) {
-    this._properties ??= new Map();
-    this._properties.set(name, value);
-  }
-  clone() {
-    const clone = Object.assign(new CalendarAttendee(), this);
-    if (this._properties) clone._properties = new Map(this._properties);
-    return clone;
   }
 }
 
@@ -138,23 +109,14 @@ class CalendarItem {
   get duration() { return this.endDate.subtractDate(this.startDate); }
   getProperty(name) { return this.properties.get(name) ?? null; }
   setProperty(name, value) { this.properties.set(name, value); }
-  deleteProperty(name) { this.properties.delete(name); }
   getCategories() { return this.categories.slice(); }
-  setCategories(categories) { this.categories = Array.from(categories); }
   getAttendees() { return this.attendees.slice(); }
-  addAttendee(attendee) { this.attendees.push(attendee); }
-  removeAttendee(attendee) { this.attendees = this.attendees.filter(value => value !== attendee); }
   getAlarms() {
     if (this.alarms === null && this.parentItem !== this) {
       this.alarms = this.parentItem.getAlarms();
     }
     return (this.alarms ?? []).slice();
   }
-  addAlarm(alarm) {
-    if (this.alarms === null) this.alarms = this.getAlarms();
-    this.alarms.push(alarm);
-  }
-  clearAlarms() { this.alarms = []; }
 
   clone() {
     const clone = Object.assign(new this.constructor(), this);
@@ -165,23 +127,6 @@ class CalendarItem {
     clone.alarms = this.getAlarms().map(alarm => alarm.clone());
     for (const name of ["startDate", "endDate", "entryDate", "dueDate", "completedDate", "recurrenceId"]) {
       if (this[name]) clone[name] = this[name].clone();
-    }
-    if (this.recurrenceInfo) {
-      clone.recurrenceInfo = this.recurrenceInfo.clone();
-      clone.recurrenceInfo.item = clone;
-      for (const name of ["occurrences", "exceptions"]) {
-        clone.recurrenceInfo[name] = this.recurrenceInfo[name].map(item => {
-          const copy = item.clone();
-          copy.parentItem = clone;
-          // Re-expanding a cloned series creates fresh unmodified proxies,
-          // even if a previous listing cached their inherited alarms.
-          // Stored exceptions keep their own snapshot, including empty lists.
-          if (name === "occurrences" && !this.recurrenceInfo.getExceptionFor(item.recurrenceId)) {
-            copy.alarms = null;
-          }
-          return copy;
-        });
-      }
     }
     return clone;
   }
@@ -196,36 +141,12 @@ class CalendarTodo extends CalendarItem {
   }
 
   isEvent() { return false; }
-  get completedDate() { return this.getProperty("COMPLETED"); }
-  set completedDate(value) { this.setProperty("COMPLETED", value); }
-  get status() { return this.getProperty("STATUS"); }
-  set status(value) { this.setProperty("STATUS", value); }
-  get percentComplete() { return this.getProperty("PERCENT-COMPLETE"); }
-  set percentComplete(value) { this.setProperty("PERCENT-COMPLETE", value); }
-
-  // CalTodo derives completion from these properties, not a separate flag.
-  get isCompleted() {
-    return this.completedDate != null || this.percentComplete === 100 || this.status === "COMPLETED";
-  }
-  set isCompleted(completed) {
-    if (completed) {
-      if (!this.completedDate) this.completedDate = new CalendarDate(new Date());
-      this.status = "COMPLETED";
-      this.percentComplete = 100;
-    } else {
-      this.deleteProperty("COMPLETED");
-      this.deleteProperty("STATUS");
-      this.deleteProperty("PERCENT-COMPLETE");
-    }
-  }
 }
 
 class RecurrenceInfo {
   constructor() {
     this.rules = [];
     this.occurrences = [];
-    this.excluded = [];
-    this.lookups = [];
     this.exceptions = [];
     this.generationCalls = [];
     this.ruleCalls = [];
@@ -234,12 +155,10 @@ class RecurrenceInfo {
   appendRecurrenceItem(rule) { this.rules.push(rule); }
   getRecurrenceItems() { return this.rules.slice(); }
   setRecurrenceItems(items) { this.rules = Array.from(items); this.materialized = true; }
-  getExceptionIds() { return this.exceptions.map(item => item.recurrenceId); }
   getExceptionFor(date) {
     return this.exceptions.find(item => item.recurrenceId.compare(date) === 0) || null;
   }
   getOccurrenceFor(date) {
-    this.lookups.push(date);
     const existing = this.occurrences.find(item => item.recurrenceId.compare(date) === 0);
     if (existing) return existing;
     // Thunderbird creates a proxy for arbitrary dates here, even when a date
@@ -276,7 +195,7 @@ class RecurrenceInfo {
         return occurrence;
       }).concat(this.exceptions, this.getOccurrenceFor(this.item.startDate))
       : this.occurrences;
-    const excludedDates = this.excluded.concat(this.rules.filter(rule => rule.date && rule.isNegative).map(rule => rule.date));
+    const excludedDates = this.rules.filter(rule => rule.date && rule.isNegative).map(rule => rule.date);
     const result = [];
     const seen = new Set();
     for (const item of candidates.slice().sort((a, b) => a.startDate.compare(b.startDate))) {
@@ -290,11 +209,9 @@ class RecurrenceInfo {
     }
     return result;
   }
-  removeOccurrenceAt(date) { this.excluded.push(date); }
   clone() {
     return Object.assign(new RecurrenceInfo(), this, {
       rules: this.rules.slice(), occurrences: this.occurrences.slice(),
-      excluded: this.excluded.slice(), lookups: this.lookups.slice(),
       exceptions: this.exceptions.slice(),
     });
   }
@@ -336,27 +253,10 @@ function makeRecurrenceRule(info, fields) {
 
 function plain(value) { return JSON.parse(JSON.stringify(value)); }
 
-function assertNoWrites(runtime) {
-  assert.equal(runtime.calls.adds.length, 0);
-  assert.equal(runtime.calls.modifies.length, 0);
-  assert.equal(runtime.calls.deletes.length, 0);
-  assert.equal(runtime.calls.dialogs.length, 0);
-  assert.equal(runtime.calls.transactions.length, 0);
-  assert.equal(runtime.calls.calendarProperties.length, 0);
-}
-
-function loadCalendarRuntime({
-  blockSkipReview, unreadableSkipReview = false, allowedAccounts,
-  allowAllCalendars = false, parser = "cal", parserFailure,
-  identity = { email: "organizer@example.com", fullName: "Organizer" },
-  identityKey = "identity-1", unreadableIdentity = false, resolvedIdentity, organizerId,
-  disabled = false, alarmMaxCount, alarmActions,
-} = {}) {
+function loadCalendarRuntime({ allowedAccounts, allowAllCalendars = true, disabled = false } = {}) {
   const prefValues = new Map();
   const prefTypes = { PREF_INVALID: 0, PREF_STRING: 32, PREF_BOOL: 128 };
-  const calls = {
-    reads: [], adds: [], modifies: [], deletes: [], dialogs: [], transactions: [], calendarProperties: [], nativeRules: [],
-  };
+  const calls = { reads: [] };
   const items = new Map();
   const preferences = {
     getPrefType(name) {
@@ -364,29 +264,11 @@ function loadCalendarRuntime({
       return typeof prefValues.get(name) === "string" ? prefTypes.PREF_STRING : prefTypes.PREF_BOOL;
     },
     getStringPref(name, fallback = "") { return prefValues.get(name) ?? fallback; },
-    setStringPref(name, value) { prefValues.set(name, value); },
-    getBoolPref(name, fallback) {
-      if (unreadableSkipReview && name.endsWith(".blockSkipReview")) throw new Error("Unreadable preference");
-      const value = prefValues.has(name) ? prefValues.get(name) : fallback;
-      if (value instanceof Error) throw value;
-      return value;
-    },
-    setBoolPref(name, value) { prefValues.set(name, value); },
-    getIntPref(_name, fallback) { return fallback; },
+    getBoolPref(name, fallback) { return prefValues.get(name) ?? fallback; },
   };
-  const calendarProperties = new Map([
-    ["imip.identity.key", identityKey], ["disabled", disabled],
-    ["capabilities.alarms.maxCount", alarmMaxCount], ["capabilities.alarms.actionValues", alarmActions],
-  ]);
-  if (resolvedIdentity !== undefined) calendarProperties.set("imip.identity", resolvedIdentity);
-  if (organizerId !== undefined) calendarProperties.set("organizerId", organizerId);
   const calendar = {
     id: "calendar-1", name: "Test calendar", type: "storage", readOnly: false,
-    getProperty(name) { return calendarProperties.get(name) ?? null; },
-    setProperty(name, value) {
-      calls.calendarProperties.push({ name, value });
-      calendarProperties.set(name, value);
-    },
+    getProperty(name) { return name === "disabled" ? disabled : null; },
     async getItem(id) { calls.reads.push({ kind: "item", id }); return items.get(id) || null; },
     getItems(filter, count, start, end) {
       assert.equal(arguments.length, 4, "calICalendar.getItems requires four arguments");
@@ -395,8 +277,6 @@ function loadCalendarRuntime({
       assert.ok(start === null || start instanceof CalendarDate, "range start must be a calIDateTime or null");
       assert.ok(end === null || end instanceof CalendarDate, "range end must be a calIDateTime or null");
       calls.reads.push({ kind: "range", filter, count, start, end });
-      // Storage calendars return an empty stream while disabled, even though
-      // addItem and getItem still work. Do not silently bypass this native gate.
       let selected = this.getProperty("disabled") ? [] : [...items.values()].filter(item => {
         if (item instanceof CalendarTodo) {
           if (!(filter & CALENDAR_FILTERS.ITEM_FILTER_TYPE_TODO)) return false;
@@ -427,27 +307,9 @@ function loadCalendarRuntime({
       }
       return result;
     },
-    async addItem(item) { calls.adds.push(item); return item; },
-    async modifyItem(item, previous) { calls.modifies.push({ item, previous }); return item; },
-    async deleteItem(item) { calls.deletes.push(item); },
-  };
-  const window = {
-    openDialog(_uri, _name, _features, args) { calls.dialogs.push({ kind: "event", ...args }); },
-    doTransaction(...args) { calls.transactions.push(args); },
-    createTodoWithDialog(targetCalendar, dueDate, _unused, todo) {
-      calls.dialogs.push({ kind: "task", calendar: targetCalendar, dueDate, todo });
-    },
   };
   const timezone = { tzid: "Europe/Warsaw" };
   const floating = { tzid: "floating" };
-  function nativeRule(line, implementation) {
-    calls.nativeRules.push({ line, implementation });
-    if (parserFailure === "throw") throw new Error("Native recurrence parser refused rule");
-    return {
-      icalString: line,
-      type: parserFailure === "missing-type" ? "" : /(?:^|[:;])FREQ=([^;]+)/i.exec(line)?.[1].toUpperCase(),
-    };
-  }
   const cal = {
     manager: { getCalendars() { calls.reads.push({ kind: "calendars" }); return [calendar]; } },
     iterate: {
@@ -468,74 +330,32 @@ function loadCalendarRuntime({
       defaultTimezone: timezone, floating,
       jsDateToDateTime(date, tz) { return new CalendarDate(date, tz); },
     },
-    createDateTime() { return new CalendarDate(); },
-    createDuration() { return new CalendarDuration(); },
     createRecurrenceDate() { return { date: null, isNegative: false, isFinite: true }; },
     category: { fromPrefs: () => ["Work", "Personal"] },
     itip: { getInvitedAttendee: item => item.invitedAttendee || null },
   };
-  if (parser === "cal") cal.createRecurrenceRule = line => nativeRule(line, "cal");
-  const Cc = {
-    "@mozilla.org/calendar/recurrence-info;1": { createInstance: () => new RecurrenceInfo() },
-    "@mozilla.org/calendar/recurrence-rule;1": {
-      createInstance() {
-        return {
-          set icalString(line) {
-            const parsed = nativeRule(line, "xpcom");
-            this.type = parsed.type;
-            this._line = parsed.icalString;
-          },
-          get icalString() { return this._line; },
-        };
-      },
-    },
-  };
   const sandbox = {
-    cal, CalEvent: CalendarItem, CalTodo: CalendarTodo, CalAttendee: CalendarAttendee, CalAlarm: CalendarAlarm, Cc,
+    cal, buildTools: loadToolSchema().buildTools,
     Ci: { nsIPrefBranch: prefTypes, calICalendar: CALENDAR_FILTERS, calIAlarm: CALENDAR_ALARM_RELATIONS },
-    Services: { prefs: preferences, wm: { getMostRecentWindow: () => window } },
-    MailServices: { accounts: { getIdentity() {
-      if (unreadableIdentity) throw new Error("Unreadable calendar identity");
-      return identity;
-    } } },
+    Services: { prefs: preferences },
     console: { warn() {}, error() {} },
   };
   const names = [
-    "PREF_ALLOWED_ACCOUNTS", "PREF_DISABLED_TOOLS", "PREF_TOOL_ACCESS_STATE", "PREF_TOOL_ACCESS_CUSTOMIZED", "PREF_BLOCK_SKIPREVIEW",
-    "PREF_ALLOW_ALL_CALENDARS", "PREF_ALLOW_ALL_ADDRESS_BOOKS", "PREF_GET_MESSAGES_LIMIT", "PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS",
-    "DEFAULT_GET_MESSAGES_LIMIT", "MAX_GET_MESSAGES_LIMIT", "UNDISABLEABLE_TOOLS",
+    "PREF_ALLOWED_ACCOUNTS", "PREF_ALLOW_ALL_CALENDARS", "PREF_ALLOW_ALL_ADDRESS_BOOKS",
   ];
   vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.resolve(__dirname, "../../extension/tool-access.js"), "utf8"), sandbox);
   vm.runInContext([
-    "const toolAccess = globalThis.ToolAccess;",
     ...names.map(constant),
-    snippet("// BEGIN CONTACT FIELD CONSTANTS", "// END CONTACT FIELD CONSTANTS"),
-    snippet("// BEGIN OUTBOUND ATTACHMENT LIMITS", "// END OUTBOUND ATTACHMENT LIMITS"),
-    snippet("// BEGIN MESSAGE HEADER LIMITS", "// END MESSAGE HEADER LIMITS"),
-    snippet("// BEGIN SEARCH RESULT LIMITS", "// END SEARCH RESULT LIMITS"),
-    snippet("function normalizeGetMessagesLimit(", "// BEGIN TOOL SCHEMA BUILDER"),
-    snippet("// BEGIN FILTER SEARCH TERM HELPERS", "// END FILTER SEARCH TERM HELPERS"),
     snippet("// BEGIN PRIVACY PREFERENCE HELPERS", "// END PRIVACY PREFERENCE HELPERS"),
     snippet("// BEGIN SERVER ACCESS HELPERS", "// END SERVER ACCESS HELPERS"),
     snippet("// BEGIN MCP TEXT SANITIZATION", "// END MCP TEXT SANITIZATION"),
     snippet("// BEGIN BOUNDED REFRESH HELPERS", "// END BOUNDED REFRESH HELPERS"),
-    snippet("// BEGIN TOOL SCHEMA BUILDER", "// END TOOL SCHEMA BUILDER"),
-    "const ALL_TOOL_NAMES = buildTools().map(tool => tool.name);",
-    snippet("// BEGIN TOOL ACCESS STATE", "// END TOOL ACCESS STATE"),
     snippet("// BEGIN TOOL SCHEMA VALIDATOR", "// END TOOL SCHEMA VALIDATOR"),
-    snippet("// BEGIN MAILBOX ADDRESS PATTERNS", "// END MAILBOX ADDRESS PATTERNS"),
     snippet("// BEGIN CALENDAR TOOLS", "// END CALENDAR TOOLS"),
-    snippet("// BEGIN OUTBOUND MAIL TOOLS", "// END OUTBOUND MAIL TOOLS"),
-    snippet("// BEGIN OUTBOUND INLINE IMAGE HELPERS", "// END OUTBOUND INLINE IMAGE HELPERS"),
     snippet("// BEGIN TOOL CALL DISPATCH", "// END TOOL CALL DISPATCH"),
-    "this.prefNames = { PREF_ALLOWED_ACCOUNTS, PREF_BLOCK_SKIPREVIEW, PREF_ALLOW_ALL_CALENDARS, PREF_ALLOW_SKIP_REVIEW_ATTENDEE_FREE_EVENTS };",
-    "this.options = {",
-    snippet("// BEGIN ATTENDEE-FREE EVENT PREFERENCE METHODS", "// END ATTENDEE-FREE EVENT PREFERENCE METHODS"),
-    "};",
-    "Object.assign(this, { callTool, validateToolArgs, coerceToolArgs, buildTools, normalizeRRule, extractRRuleFromItem, formatEvent, formatAttendee, formatOrganizer });",
+    "this.prefNames = { PREF_ALLOWED_ACCOUNTS, PREF_ALLOW_ALL_CALENDARS };",
   ].join("\n"), sandbox);
-  if (blockSkipReview !== undefined) prefValues.set(sandbox.prefNames.PREF_BLOCK_SKIPREVIEW, blockSkipReview);
+  sandbox.isToolEnabled = () => true;
   if (allowedAccounts !== undefined) {
     prefValues.set(sandbox.prefNames.PREF_ALLOWED_ACCOUNTS,
       typeof allowedAccounts === "string" ? allowedAccounts : JSON.stringify(allowedAccounts));
@@ -598,8 +418,7 @@ function loadCalendarRuntime({
     return master;
   }
   return {
-    ...sandbox, calls, items, calendar, window, prefValues, date, makeEvent, seedEvent, seedTask, seedSeries, seedDenseSeries,
-    makeAttendee: fields => new CalendarAttendee(fields),
+    ...sandbox, calls, calendar, date, makeEvent, seedEvent, seedTask, seedSeries, seedDenseSeries,
     makeAlarm({ seconds = -3600, related = CALENDAR_ALARM_RELATIONS.ALARM_RELATED_START, ...fields } = {}) {
       const alarm = new CalendarAlarm({ action: "DISPLAY", related, ...fields });
       if (related !== CALENDAR_ALARM_RELATIONS.ALARM_RELATED_ABSOLUTE) alarm.offset = new CalendarDuration(seconds);
@@ -614,4 +433,4 @@ function loadCalendarRuntime({
   };
 }
 
-module.exports = { loadCalendarRuntime, plain, assertNoWrites };
+module.exports = { loadCalendarRuntime, plain };

@@ -166,8 +166,8 @@ function makeHarness({ rows, direct = true, allowEncrypted = false, msPerYield =
     source.slice(keywordStart, keywordEnd + 3),
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
     snippet("function isFolderAccessible(", "function toColumnarTable("),
-    snippet("function getUserTags(", "// BEGIN OUTBOUND ATTACHMENT CONVERSION"),
-    snippet("function openFolder(", "function findTrashFolder("),
+    snippet("function getUserTags(", "// BEGIN MESSAGE TEXT CONVERSION"),
+    snippet("function openFolder(", "// BEGIN MESSAGE SEARCH"),
     snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
     snippet("// BEGIN INLINE ATTACHMENT BASE64 HELPERS", "// END INLINE ATTACHMENT BASE64 HELPERS"),
     snippet("// BEGIN TOOL SCHEMA VALIDATOR", "// END TOOL SCHEMA VALIDATOR"),
@@ -934,8 +934,8 @@ describe("database and header collection during pending yields", () => {
     snippet("const INTERNAL_KEYWORDS = new Set([", "]);") + "]);",
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
     snippet("function isFolderAccessible(", "function toColumnarTable("),
-    snippet("function getUserTags(", "// BEGIN OUTBOUND ATTACHMENT CONVERSION"),
-    snippet("function openFolder(", "function findTrashFolder("),
+    snippet("function getUserTags(", "// BEGIN MESSAGE TEXT CONVERSION"),
+    snippet("function openFolder(", "// BEGIN MESSAGE SEARCH"),
     snippet("// BEGIN MESSAGE HEADER READ TOOLS", "// END MESSAGE HEADER READ TOOLS"),
   ].join("\n");
 

@@ -129,6 +129,34 @@ describe("Installer profile discovery", { skip: process.platform !== "linux" }, 
     });
   }
 
+  const slimId = "thunderbird-mcp-slim@lei4519.github.io";
+  const hasZipTools = ["zip", "unzip"].every(command => spawnSync(command, ["-v"]).status === 0);
+  for (const [label, gecko, accepted] of [
+    ["Slim", { id: slimId }, true],
+    ["a different add-on", { id: "other@example.org" }, false],
+    ["an update feed", { id: slimId, update_url: "https://example.org/updates.json" }, false],
+  ]) {
+    it(`${accepted ? "installs" : "refuses"} ${label} at the shared XPI path`, { skip: !hasZipTools }, () => {
+      const profile = makeProfile(path.join(home, legacyRoot));
+      const extensions = path.join(profile, "extensions");
+      const xpi = path.join(root, "dist", "thunderbird-mcp.xpi");
+      fs.mkdirSync(path.dirname(xpi));
+      fs.writeFileSync(path.join(root, "manifest.json"), JSON.stringify({ browser_specific_settings: { gecko } }));
+      const zip = spawnSync("zip", ["-q", xpi, "manifest.json"], { cwd: root });
+      assert.equal(zip.status, 0, zip.stderr);
+
+      const result = spawnSync("bash", [script], { cwd: root, env: { ...process.env, HOME: home }, encoding: "utf8" });
+      if (accepted) {
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(fs.readdirSync(extensions), [`${slimId}.xpi`]);
+        assert.deepEqual(fs.readFileSync(path.join(extensions, `${slimId}.xpi`)), fs.readFileSync(xpi));
+      } else {
+        assert.equal(result.status, 1, result.stderr);
+        assert.equal(fs.existsSync(extensions), false);
+      }
+    });
+  }
+
   it("rejects an unknown argument before building or discovering profiles", () => {
     const typo = "--dryrun";
     fs.writeFileSync(path.join(scriptsDir, "build.sh"), "#!/bin/bash\nexit 99\n", { mode: 0o700 });

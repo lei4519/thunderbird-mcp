@@ -1,12 +1,11 @@
 {
   "manifest_version": 2,
-  "name": "Thunderbird MCP",
+  "name": "Thunderbird MCP Slim",
   "version": "0.11.0",
-  "description": "MCP server for AI assistants to access email, contacts, and calendars",
+  "description": "Local MCP access to selected mail accounts, optional contacts and calendars, and read/unread status.",
   "browser_specific_settings": {
     "gecko": {
-      "id": "thunderbird-mcp@tkasperczyk.dev",
-      "update_url": "https://updates.tomaszkasperczyk.name/thunderbird-mcp/updates.json",
+      "id": "thunderbird-mcp-slim@lei4519.github.io",
       "strict_min_version": "128.0",
       "strict_max_version": "200.*"
     }
@@ -45,11 +44,7 @@
   },
   "permissions": [
     "accountsRead",
-    "addressBooks",
-    "messagesRead",
-    "messagesMove",
-    "accountsFolders",
-    "compose"
+    "messagesRead"
   ],
   "web_accessible_resources": []
 }

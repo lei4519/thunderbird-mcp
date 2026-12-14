@@ -500,11 +500,6 @@ nsHttpServer.prototype = {
     this._start(port, "[::1]", true);
   },
 
-  // Bind to all interfaces (0.0.0.0 + [::]) for WSL/Docker/remote access.
-  startAll(port) {
-    this._start(port, "0.0.0.0");
-  },
-
   _start(port, host, dualStack) {
     if (this._socket) {
       throw Components.Exception("", Cr.NS_ERROR_ALREADY_INITIALIZED);
@@ -533,13 +528,6 @@ nsHttpServer.prototype = {
 
     try {
       var loopback = true;
-      if (
-        this._host != "127.0.0.1" &&
-        this._host != "localhost" &&
-        this._host != "[::1]"
-      ) {
-        loopback = false;
-      }
 
       // When automatically selecting a port, sometimes the chosen port is
       // "blocked" from clients. We don't want to use these ports because
@@ -934,16 +922,6 @@ function resolveIdentityFromHostHeader(identity, hostPort) {
 
   var scheme = identity.getScheme(host, port);
   if (!scheme) {
-    if (identity._host === "0.0.0.0") {
-      // In listenAll/startAll mode the Host header may reflect Docker,
-      // reverse-proxy, or WSL port mapping, so it is NOT a security boundary.
-      // The required Authorization Bearer token is the security boundary.
-      return {
-        scheme: identity.primaryScheme,
-        host: identity.primaryHost,
-        port: identity.primaryPort,
-      };
-    }
     return { error: HTTP_400, reason: "unrecognized" };
   }
 

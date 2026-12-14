@@ -1,9 +1,6 @@
 "use strict";
 
-// The real nsMsgSearchAttrib enum, from
-// comm-central/mailnews/search/public/nsMsgSearchCore.idl. Note the gaps: the
-// enum is not contiguous past AllAddresses(9), which is what the original
-// ATTRIB_MAP got wrong.
+// Native search attributes, from comm-central/mailnews/search/public/nsMsgSearchCore.idl.
 const ATTRIB = {
   Custom: -2, Default: -1,
   Subject: 0, Sender: 1, Body: 2, Date: 3, Priority: 4, MsgStatus: 5,
@@ -140,18 +137,7 @@ function makeSearchTerm() {
   };
 }
 
-// nsIMsgSearchSession exposes the term factory and collection used by filters.
-function makeSearchSession() {
-  const terms = [];
-  return {
-    createTerm: makeSearchTerm,
-    appendTerm(term) { terms.push(term); },
-    get searchTerms() { return terms.slice(); },
-  };
-}
-
 module.exports = {
-  ATTRIB, OPS, ACTIONS, ATTACHMENT_FLAG,
-  LEGACY_ATTRIB, LEGACY_ACTIONS, FILTER_TYPES, LEGAL_ACCESSOR,
-  makeCi, makeSearchValue, makeSearchTerm, makeSearchSession,
+  ATTRIB, OPS, ACTIONS, ATTACHMENT_FLAG, LEGACY_ATTRIB, LEGACY_ACTIONS, FILTER_TYPES,
+  makeCi, makeSearchTerm,
 };

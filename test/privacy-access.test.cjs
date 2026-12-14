@@ -2,21 +2,7 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { loadPrivacyRuntime, manifest } = require("./helpers/privacy-access.cjs");
-
-describe("Folder and message options in production schemas and dispatch", () => {
-  it("exposes favoritesOnly and copyTo and forwards both to their handlers", async () => {
-    const runtime = loadPrivacyRuntime();
-    const folders = runtime.tools.find(tool => tool.name === "listFolders");
-    const update = runtime.tools.find(tool => tool.name === "updateMessage");
-    assert.equal(folders.inputSchema.properties.favoritesOnly.type, "boolean");
-    assert.equal(update.inputSchema.properties.copyTo.type, "string");
-    await runtime.callTool("listFolders", { favoritesOnly: true });
-    assert.equal(runtime.calls[0].args[3], true);
-    await runtime.callTool("updateMessage", { copyTo: "imap://account/Project" });
-    assert.equal(runtime.calls[1].args[9], "imap://account/Project");
-  });
-});
+const { loadPrivacyRuntime } = require("./helpers/privacy-access.cjs");
 
 describe("Access preferences use the same production parser in options and server", () => {
   for (const raw of ["{", "null", "{}", "true", '"account1"', "[1]", '["account1",false]', "[{}]", true, false, 0, 1, -1]) {
@@ -56,23 +42,23 @@ describe("Access preferences use the same production parser in options and serve
   });
 
   for (const raw of [undefined, "", "[]"]) {
-    it(`keeps unrestricted behavior for ${String(raw)}`, async () => {
+    it(`grants no accounts for ${String(raw)}`, async () => {
       const runtime = loadPrivacyRuntime({ initial: raw === undefined ? {} : {
         PREF_ALLOWED_ACCOUNTS: raw, PREF_DISABLED_TOOLS: raw,
       } });
       const accounts = await runtime.options.getAccountAccessConfig();
       const tools = await runtime.options.getToolAccessConfig();
-      assert.equal(accounts.mode, "all");
+      assert.equal(accounts.mode, "none");
       assert.equal(tools.mode, "all");
       assert.equal(tools.getMessagesLimit, 10);
-      assert.ok(accounts.accounts.every(account => account.allowed && runtime.isAccountAllowed(account.id)));
+      assert.ok(accounts.accounts.every(account => !account.allowed && !runtime.isAccountAllowed(account.id)));
       assert.ok(tools.tools.every(tool => tool.enabled && runtime.isToolEnabled(tool.name)));
       if (raw === undefined) {
         for (const name of ["PREF_ALLOWED_ACCOUNTS", "PREF_DISABLED_TOOLS"]) {
           assert.equal(runtime.Services.prefs.getPrefType(runtime.prefNames[name]), runtime.Ci.nsIPrefBranch.PREF_INVALID);
           assert.equal(runtime.values.has(runtime.prefNames[name]), false);
         }
-        assert.equal(runtime.writes.length, 0, "missing access preferences retain the unrestricted defaults without writes");
+        assert.equal(runtime.writes.length, 0, "missing access preferences retain defaults without writes");
       }
     });
   }
@@ -80,7 +66,7 @@ describe("Access preferences use the same production parser in options and serve
   it("matches explicit account grants and tool exclusions", async () => {
     const runtime = loadPrivacyRuntime({ initial: {
       PREF_ALLOWED_ACCOUNTS: '["account1"]',
-      PREF_DISABLED_TOOLS: '["getMessage","deleteContact"]',
+      PREF_DISABLED_TOOLS: '["getMessage","getContact"]',
     } });
     const accounts = await runtime.options.getAccountAccessConfig();
     const tools = await runtime.options.getToolAccessConfig();
@@ -95,7 +81,7 @@ describe("Access preferences use the same production parser in options and serve
       assert.equal(tool.enabled, runtime.isToolEnabled(tool.name));
     }
     assert.equal(runtime.isToolEnabled("getMessage"), false);
-    assert.equal(runtime.isToolEnabled("deleteContact"), false);
+    assert.equal(runtime.isToolEnabled("getContact"), false);
     assert.equal(runtime.isToolEnabled("listCalendars"), true);
   });
 
@@ -128,14 +114,13 @@ describe("Calendar and address-book access at the production tool dispatcher", (
   const directArgs = {
     calendarId: "private-calendar", eventId: "private-event", taskId: "private-task",
     addressBookId: "private-book", contactId: "private-contact", query: "contact",
-    title: "New item", email: "contact@example.com", skipReview: true,
   };
 
   for (const raw of ['["account1"]', '["account1","account2"]', "{", '["account1",null]']) {
     it(`blocks every resource tool before its handler runs with restriction ${raw}`, async () => {
       const runtime = loadPrivacyRuntime({ initial: { PREF_ALLOWED_ACCOUNTS: raw } });
       const resources = runtime.tools.filter(tool => ["calendar", "contacts"].includes(tool.group));
-      for (const name of ["listCalendars", "getContact", "createContact", "updateContact", "deleteContact", "createEvent", "updateEvent", "deleteEvent", "createTask", "updateTask"]) {
+      for (const name of ["listCalendars", "getContact", "listTasks", "listEvents", "searchContacts"]) {
         assert.ok(resources.some(tool => tool.name === name), `Missing resource tool coverage: ${name}`);
       }
       for (const tool of resources) {
@@ -146,6 +131,19 @@ describe("Calendar and address-book access at the production tool dispatcher", (
       assert.equal(runtime.calls.length, 0, "no listing, direct lookup or write may reach a handler");
     });
   }
+
+  it("discards provider results when access is revoked during an event read", async () => {
+    const runtime = loadPrivacyRuntime({ initial: { PREF_ALLOW_ALL_CALENDARS: true } });
+    let complete;
+    runtime.handlerResults.set("listEvents", new Promise(resolve => { complete = resolve; }));
+    const pending = runtime.callTool("listEvents", {});
+    assert.equal(runtime.calls.length, 1);
+    await runtime.options.setPrivacySettings(false, false, false);
+    complete([{ title: "private event" }]);
+    const result = await pending;
+    assert.match(result.error, /Allow all calendars/);
+    assert.doesNotMatch(JSON.stringify(result), /private event/);
+  });
 
   for (const group of ["calendar", "contacts"]) {
     it(`allows only ${group} after its options checkbox is enabled`, async () => {
@@ -165,13 +163,13 @@ describe("Calendar and address-book access at the production tool dispatcher", (
   }
 
   for (const raw of [undefined, "", "[]"]) {
-    it(`allows all resource tools without configured restrictions: ${String(raw)}`, async () => {
+    it(`blocks all resource tools without opt-in: ${String(raw)}`, async () => {
       const runtime = loadPrivacyRuntime({ initial: raw === undefined ? {} : { PREF_ALLOWED_ACCOUNTS: raw } });
       const resources = runtime.tools.filter(tool => ["calendar", "contacts"].includes(tool.group));
       for (const tool of resources) {
-        assert.equal((await runtime.callTool(tool.name, directArgs)).handled, tool.name);
+        assert.match((await runtime.callTool(tool.name, directArgs)).error, /Account restrictions block/);
       }
-      assert.equal(runtime.calls.length, resources.length);
+      assert.equal(runtime.calls.length, 0);
     });
   }
 
@@ -190,23 +188,6 @@ describe("Calendar and address-book access at the production tool dispatcher", (
       assert.equal(runtime.calls.length, 0);
     }
   });
-});
-
-describe("filter address book checks share the contact tool decision", () => {
-  const cases = [
-    [{}, []], [{ PREF_ALLOWED_ACCOUNTS: "[]" }, []], [{ PREF_ALLOWED_ACCOUNTS: '["account1"]' }, []],
-    [{ PREF_ALLOWED_ACCOUNTS: "{" }, []], [{ PREF_ALLOWED_ACCOUNTS: '["account1"]', PREF_ALLOW_ALL_ADDRESS_BOOKS: true }, []],
-    [{ PREF_ALLOWED_ACCOUNTS: '["account1"]', PREF_ALLOW_ALL_CALENDARS: true }, []],
-    [{ PREF_ALLOWED_ACCOUNTS: '["account1"]', PREF_ALLOW_ALL_ADDRESS_BOOKS: true }, ["PREF_ALLOW_ALL_ADDRESS_BOOKS"]],
-    [{ PREF_ALLOWED_ACCOUNTS: '["account1"]' }, ["PREF_ALLOWED_ACCOUNTS"]],
-  ];
-  for (const [initial, unreadable] of cases) {
-    it(`matches getContact for ${JSON.stringify(initial)} unreadable=${unreadable.join(",") || "none"}`, async () => {
-      const runtime = loadPrivacyRuntime({ initial, unreadable });
-      const blocked = Boolean((await runtime.callTool("getContact", { contactId: "contact" })).error);
-      assert.equal(runtime.isAddressBookAccessRestricted(), blocked);
-    });
-  }
 });
 
 describe("Options-only privacy preferences", () => {
@@ -344,7 +325,7 @@ describe("Text returned by the production dispatcher", () => {
   }
 
   it("cleans calendar/account/folder names, category lists, and columnar names while preserving paths", async () => {
-    const runtime = loadPrivacyRuntime();
+    const runtime = loadPrivacyRuntime({ initial: { PREF_ALLOW_ALL_CALENDARS: true } });
     const hidden = "na\u202Eme\u{E0041}";
     const names = runtime.sanitizeToolResultText({ calendarName: hidden, accountName: hidden, folder: hidden });
     assert.deepEqual(JSON.parse(JSON.stringify(names)), { calendarName: "name", accountName: "name", folder: "name" });
@@ -368,96 +349,5 @@ describe("Text returned by the production dispatcher", () => {
     assert.equal(result[metadataKey], blocks);
     assert.equal(Object.getOwnPropertyDescriptor(result, metadataKey).enumerable, false);
     assert.equal(JSON.stringify(result).includes("aW1hZ2U="), false);
-  });
-});
-
-describe("Stable-token cleanup during enabled uninstall", () => {
-  for (const legacyAddonManager of [false, true]) {
-    it(`clears only this add-on's stable token (legacy import: ${legacyAddonManager})`, () => {
-      const runtime = loadPrivacyRuntime({ legacyAddonManager, initial: {
-        PREF_STABLE_AUTH_TOKEN: "a".repeat(64),
-        PREF_ALLOWED_ACCOUNTS: '["account1"]',
-        PREF_ALLOW_ENCRYPTED_MESSAGES: true,
-      } });
-      const owner = {};
-      const id = manifest.browser_specific_settings.gecko.id;
-      runtime.registerUninstallListener.call(owner, { extension: { id } });
-      runtime.registerUninstallListener.call(owner, { extension: { id } });
-      assert.equal(runtime.addedListeners.length, 1, "repeated getAPI calls must reuse the listener");
-      const listener = runtime.addedListeners[0];
-      listener.onUninstalling({ id: "another-addon@example.com" });
-      assert.equal(runtime.values.get(runtime.prefNames.PREF_STABLE_AUTH_TOKEN), "a".repeat(64));
-      assert.equal(runtime.writes.length, 0);
-      listener.onUninstalling({ id });
-      assert.equal(runtime.values.has(runtime.prefNames.PREF_STABLE_AUTH_TOKEN), false);
-      assert.equal(runtime.values.get(runtime.prefNames.PREF_ALLOWED_ACCOUNTS), '["account1"]');
-      assert.equal(runtime.values.get(runtime.prefNames.PREF_ALLOW_ENCRYPTED_MESSAGES), true);
-      assert.deepEqual(runtime.writes, [{ name: runtime.prefNames.PREF_STABLE_AUTH_TOKEN }]);
-    });
-  }
-
-  it("removes the registered listener on shutdown without clearing the token", () => {
-    const runtime = loadPrivacyRuntime({ initial: { PREF_STABLE_AUTH_TOKEN: "b".repeat(64) } });
-    const owner = {};
-    runtime.registerUninstallListener.call(owner, { extension: { id: manifest.browser_specific_settings.gecko.id } });
-    const listener = runtime.addedListeners[0];
-    runtime.removeUninstallListener.call(owner);
-    runtime.removeUninstallListener.call(owner);
-    assert.deepEqual(runtime.removedListeners, [listener]);
-    assert.equal(runtime.addonListeners.size, 0);
-    assert.equal(owner._uninstallListener, null);
-    assert.equal(owner._addonManager, null);
-    assert.equal(runtime.values.get(runtime.prefNames.PREF_STABLE_AUTH_TOKEN), "b".repeat(64));
-    assert.equal(runtime.writes.length, 0);
-  });
-});
-
-
-describe("production tool dependency access", () => {
-  for (const disabled of [[], ["sendMail"], ["dryRunCompose"], ["sendMail", "dryRunCompose"]]) {
-    it(`shares list/call/Options decisions and preserves own choices for ${JSON.stringify(disabled)}`, async () => {
-      const runtime = loadPrivacyRuntime({ initial: { PREF_DISABLED_TOOLS: JSON.stringify(disabled) } });
-      const enabled = !disabled.includes("sendMail") && !disabled.includes("dryRunCompose");
-      const listed = (await runtime.http("tools/list")).result.tools;
-      assert.equal(listed.some(tool => tool.name === "dryRunCompose"), enabled);
-      assert.equal(listed.some(tool => tool.name === "sendMail"), !disabled.includes("sendMail"));
-      const call = await runtime.http("tools/call", { name: "dryRunCompose", arguments: { to: "x", subject: "s", body: "b" } });
-      if (enabled) assert.equal(JSON.parse(call.result.content[0].text).handled, "dryRunCompose");
-      else {
-        assert.match(call.error.message, /Tool is disabled/);
-        assert.equal(runtime.calls.length, 0);
-      }
-      const config = await runtime.options.getToolAccessConfig();
-      const child = config.tools.find(tool => tool.name === "dryRunCompose");
-      assert.equal(child.enabled, enabled);
-      assert.equal(child.configuredEnabled, !disabled.includes("dryRunCompose"));
-      assert.deepEqual(Array.from(child.dependencies), ["sendMail"]);
-      assert.equal((await runtime.options.setToolAccess(disabled, 7, config.revision)).success, true);
-      assert.deepEqual(Array.from((await runtime.options.getToolAccessConfig()).disabledTools), disabled);
-    });
-  }
-
-  it("retains corrupt-pref fail-closed access and required tools", async () => {
-    for (const value of ["{", '["__all__"]', '42']) {
-      const runtime = loadPrivacyRuntime({ initial: { PREF_DISABLED_TOOLS: value } });
-      const listed = (await runtime.http("tools/list")).result.tools;
-      assert.deepEqual(listed.map(tool => tool.name).sort(), ["getAccountAccess", "listAccounts", "listFolders"]);
-      const response = await runtime.http("tools/call", { name: "dryRunCompose", arguments: {} });
-      assert.match(response.error.message, /Tool is disabled/);
-      assert.equal(runtime.calls.length, 0);
-    }
-  });
-
-  it("handles transitive dependencies and fails closed on dependency cycles using the production registry function", () => {
-    for (const cycle of [false, true]) {
-      const runtime = loadPrivacyRuntime({
-        initial: { PREF_DISABLED_TOOLS: '["saveDraft"]' },
-        policyTransform: code => code.replace('dryRunCompose: Object.freeze(["sendMail"])',
-          `dryRunCompose: ["sendMail"], sendMail: [${cycle ? '"dryRunCompose"' : '"saveDraft"'}]`),
-      });
-      assert.equal(runtime.isToolEnabled("dryRunCompose"), false);
-      assert.equal(runtime.isToolEnabled("sendMail"), false);
-      assert.equal(runtime.isToolEnabled("listAccounts"), true);
-    }
   });
 });

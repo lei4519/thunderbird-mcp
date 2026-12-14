@@ -30,18 +30,16 @@ function loadRawMimeHelpers() {
   vm.runInContext(
     `${snippet}
 this.parseAttachmentPartsFromRawMime = parseAttachmentPartsFromRawMime;
-this.attachmentSaveLooksWrong = attachmentSaveLooksWrong;`,
+`,
     sandbox
   );
   return {
     parseAttachmentPartsFromRawMime: sandbox.parseAttachmentPartsFromRawMime,
-    attachmentSaveLooksWrong: sandbox.attachmentSaveLooksWrong,
   };
 }
 
 const {
   parseAttachmentPartsFromRawMime,
-  attachmentSaveLooksWrong,
 } = loadRawMimeHelpers();
 
 function utf8(bytes) {
@@ -336,21 +334,5 @@ ${part}
       parts = parseAttachmentPartsFromRawMime(raw);
     });
     assert.equal(parts.length, 0);
-  });
-});
-
-describe("attachment save size heuristic", () => {
-  it("allows exact empty and small tolerated variance", () => {
-    assert.equal(attachmentSaveLooksWrong(0, 0), false);
-    assert.equal(attachmentSaveLooksWrong(null, 42), false);
-    assert.equal(attachmentSaveLooksWrong(100, 95), false);
-    assert.equal(attachmentSaveLooksWrong(100, 99), false);
-  });
-
-  it("rejects zero-byte and significant mismatches", () => {
-    assert.equal(attachmentSaveLooksWrong(null, 0), true);
-    assert.equal(attachmentSaveLooksWrong(100, 0), true);
-    assert.equal(attachmentSaveLooksWrong(100, 91), true);
-    assert.equal(attachmentSaveLooksWrong(1000, 940), true);
   });
 });

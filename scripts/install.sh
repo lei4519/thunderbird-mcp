@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install the Thunderbird MCP extension
+# Install the Thunderbird MCP Slim extension
 
 set -euo pipefail
 
@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 DIST_DIR="$PROJECT_DIR/dist"
 XPI_FILE="$DIST_DIR/thunderbird-mcp.xpi"
+ADDON_ID="thunderbird-mcp-slim@lei4519.github.io"
 DEFAULT_PROFILE_FILE="$SCRIPT_DIR/default-profile"
 
 DRY_RUN=0
@@ -335,6 +336,18 @@ if [[ "$DRY_RUN" -eq 0 && "$PRINT_PROFILE" -eq 0 && ! -f "$XPI_FILE" ]]; then
     "$SCRIPT_DIR/build.sh"
 fi
 
+# The upstream XPI has the same filename. Never install it as Slim.
+if [[ "$DRY_RUN" -eq 0 && "$PRINT_PROFILE" -eq 0 ]]; then
+    if ! unzip -p "$XPI_FILE" manifest.json | node -e '
+        const manifest = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        const gecko = manifest.browser_specific_settings?.gecko;
+        if (gecko?.id !== process.argv[1] || "update_url" in gecko) process.exit(1);
+    ' "$ADDON_ID"; then
+        echo "Error: Cannot verify the Slim XPI. Check Node.js and unzip, then rebuild from the fork." >&2
+        exit 1
+    fi
+fi
+
 PROFILE_DIR="$(find_profile)"
 if [[ "$PRINT_PROFILE" -eq 1 ]]; then
     printf '%s\n' "$PROFILE_DIR"
@@ -352,11 +365,9 @@ echo "Installing to profile: $PROFILE_DIR"
 # Create extensions directory if needed
 mkdir -p "$EXTENSIONS_DIR"
 
-# Copy extension
-echo "Warning: Re-running install.sh overwrites the AddonManager-managed file and can downgrade an auto-updated build; to bootstrap once, use Tools > Add-ons > Install from File, then let auto-update handle the rest."
-cp "$XPI_FILE" "$EXTENSIONS_DIR/thunderbird-mcp@tkasperczyk.dev.xpi"
+cp "$XPI_FILE" "$EXTENSIONS_DIR/$ADDON_ID.xpi"
 
 echo "Installed! Restart Thunderbird to activate."
 echo ""
 echo "To configure your MCP client, add to your MCP settings:"
-echo "  thunderbird-mail: node $PROJECT_DIR/mcp-bridge.cjs"
+printf '  thunderbird-mcp-slim: node "%s/mcp-bridge.cjs"\n' "$PROJECT_DIR"

@@ -5,13 +5,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { makeDirectSendPrefs, prefTypes } = require("./helpers/direct-send-prefs.cjs");
-const { makeDirectSendAttachments, assertNoAttachmentEffects } = require("./helpers/direct-send-attachments.cjs");
 const { JAPANESE_PDF_NAME, JAPANESE_PDF_BODY, japanesePdfMessage } = require("./helpers/japanese-pdf-message.cjs");
 const NS_ERROR_NOT_IMPLEMENTED = 0x80004001;
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
-// Same marker assertions and VM loading pattern as validation.test.cjs.
 function snippet(name) {
   const start = source.indexOf(`// BEGIN ${name}`);
   const end = source.indexOf(`// END ${name}`, start);
@@ -19,12 +16,9 @@ function snippet(name) {
   return source.slice(start, end);
 }
 
-function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" }, allowed = false, unreadable = false, raw = "Content-Type: text/plain\r\n\r\nvisible", DOMParser: Parser = null, streamError, mimeError, imap = null, remote = imap, localStream = false, localStreamError = null, hdr: headerOverrides = {} } = {}) {
-  const attachments = makeDirectSendAttachments();
+function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" }, allowed = false, unreadable = false, raw = "Content-Type: text/plain\r\n\r\nvisible", DOMParser: Parser = null, streamError, imap = null, remote = imap, localStream = false, localStreamError = null, hdr: headerOverrides = {} } = {}) {
   const calls = {
-    options: [], imports: 0, streams: 0, sends: [], reviews: 0, logs: [], order: [], timers: [],
-    created: { params: 0, fields: 0, compose: 0, sender: 0 },
-    attachments: attachments.calls,
+    options: [], imports: 0, streams: 0, logs: [], timers: [],
     serverStreams: 0,
   };
   const folder = {
@@ -33,7 +27,6 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     getMsgInputStream() {
       calls.streams++;
       calls.genericStreams++;
-      calls.order.push("raw");
       if (streamError) throw streamError;
       return { close() {} };
     },
@@ -41,7 +34,6 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     ...(localStream ? { getLocalMsgStream() {
       calls.streams++;
       calls.localStreams++;
-      calls.order.push("raw");
       if (localStreamError) throw localStreamError;
       if (streamError) throw streamError;
       return { close() {} };
@@ -63,31 +55,24 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     atob,
     btoa,
     Services: { prefs: {
-      ...makeDirectSendPrefs(),
-      getBoolPref() { if (unreadable) throw Error("unreadable"); return allowed; },
+      getBoolPref(name, fallback) {
+        if (unreadable) throw Error("unreadable");
+        return name === "extensions.thunderbird-mcp-slim.allowEncryptedMessages" ? allowed : fallback;
+      },
     } },
     ChromeUtils: { importESModule: () => {
       calls.imports++;
-      calls.order.push("import");
       return {
-      MsgHdrToMimeMessage(msgHdr, _listener, callback, _download, options) {
-        calls.options.push(options);
-        calls.order.push("mime");
-        if (mimeError) throw mimeError;
-        callback(msgHdr, mime);
-      },
+        MsgHdrToMimeMessage(msgHdr, _listener, callback, _download, options) {
+          calls.options.push(options);
+          callback(msgHdr, mime);
+        },
       };
     } },
     findMessage: () => ({ msgHdr: hdr, folder }),
     getUserTags: () => [],
     getConfiguredGetMessagesLimit: () => 10,
-    readMessageStreamFully: () => raw,
-    isSkipReviewBlocked: () => false,
     isToolEnabled: () => true,
-    filePathsToAttachDescs: attachments.convert,
-    materializeAttachmentDescs: attachments.materialize,
-    MailServices: { accounts: { accounts: [{ key: "account", identities: [{ key: "sender" }] }] } },
-    descsToMsgAttachments: attachments.toNative,
     Cc: {
       "@mozilla.org/timer;1": { createInstance() {
         const timer = {
@@ -97,31 +82,8 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
         calls.timers.push(timer);
         return timer;
       } },
-      "@mozilla.org/messengercompose/composeparams;1": { createInstance() {
-        calls.created.params++;
-        return {};
-      } },
-      "@mozilla.org/messengercompose/composefields;1": { createInstance() {
-        calls.created.fields++;
-        return { setHeader() {} };
-      } },
-      "@mozilla.org/messengercompose/compose;1": { createInstance() {
-        calls.created.compose++;
-        return {};
-      } },
-      "@mozilla.org/messengercompose/send;1": { createInstance() {
-        calls.created.sender++;
-        return {};
-      } },
     },
-    Ci: { nsIPrefBranch: prefTypes, nsITimer: { TYPE_ONE_SHOT: 0 }, nsIMsgCompType: { Reply: 1, ReplyAll: 2, ForwardInline: 3 }, nsIMsgCompDeliverMode: { Now: 0 }, nsIMsgFolder: {} },
-    setComposeIdentity(params) { params.identity = { key: "sender" }; },
-    resolveComposeFormat: () => ({ useHtml: false, format: 0 }),
-    async sendThroughCompose(params, attachments) {
-      calls.sends.push({ ...params.composeFields, attachments });
-      return { success: true };
-    },
-    async openComposeWindowWithCustomizations() { calls.reviews++; return { success: true }; },
+    Ci: { nsITimer: { TYPE_ONE_SHOT: 0 } },
   };
   if (remote) {
     // A remote (IMAP or add-on) message service streaming the server's copy in two chunks.
@@ -157,47 +119,15 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
   vm.createContext(sandbox);
   vm.runInContext([
     source.match(/^const PREF_\w+ = .+;$/gm).join("\n"),
-    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("MIME CONTENT TYPE HELPER"), snippet("COMPOSE SIGNATURE HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("PRIVACY PREFERENCE HELPERS"), snippet("MCP TEXT SANITIZATION"),
     snippet("MESSAGE TEXT CONVERSION"), snippet("RAW MIME PARSING HELPERS"),
     snippet("RAW MIME ATTACHMENT HELPERS"), snippet("INLINE IMAGE CONTENT HELPERS"),
     snippet("INLINE ATTACHMENT BASE64 HELPERS"), snippet("ENCRYPTED MESSAGE GUARD"),
-    snippet("DIRECT SEND ENCRYPTION GUARD"), snippet("DIRECT SEND ORIGINAL GUARD"),
-    snippet("COMPOSE SIZE GUARD"), snippet("COMPOSE ACCOUNT KEY"),
-    snippet("MESSAGE READ TOOLS"), snippet("REPLY TOOL"), snippet("FORWARD TOOL"),
+    snippet("MESSAGE READ TOOLS"),
   ].join("\n"), sandbox);
   // The production stream reader is loaded with its helper block; serve the fixture instead.
   sandbox.readMessageStreamFully = () => raw;
-  // Searched for test call-through defaults -> found the invoke lambdas below.
-  // Give every direct call real path and inline inputs without changing reads,
-  // review windows, or automatic drafts that omit their caller attachments.
-  for (const [name, attachmentIndex, skipReviewIndex] of [
-    ["replyToMessage", 9, 10],
-    ["forwardMessage", 8, 9],
-  ]) {
-    const invoke = sandbox[name];
-    sandbox[name] = (...args) => {
-      if (args[skipReviewIndex] && args[attachmentIndex] === undefined) args[attachmentIndex] = attachments.entries;
-      return invoke(...args);
-    };
-  }
   return { api: sandbox, calls };
-}
-
-// Searched for original-message refusal assertions -> found identity-only
-// assertRefused in direct-send-encryption, whose no-MIME check does not fit.
-// Reuse its constructor-counter and review-instruction assertions here.
-function assertOriginalRefused(calls, result) {
-  assert.equal(result.success, undefined);
-  assert.match(result.error, /encrypted messages is blocked/);
-  assert.match(result.error, /skipReview: false/);
-  assert.match(result.error, /review window/);
-  assert.match(result.error, /Thunderbird.*encryption/);
-  assert.doesNotMatch(result.error, /enable.*read encrypted/i);
-  assert.deepEqual(calls.created, { params: 0, fields: 0, compose: 0, sender: 0 });
-  assert.equal(calls.sends.length, 0);
-  assert.equal(calls.reviews, 0);
-  assertNoAttachmentEffects(calls.attachments);
 }
 
 const encryptedTrees = [
@@ -212,20 +142,7 @@ const encryptedTrees = [
   { label: "inline OpenPGP", contentType: "text/plain", body: "-----BEGIN PGP MESSAGE-----\nciphertext" },
 ];
 
-const protectedRawOriginals = [
-  ["OpenPGP MIME", [
-    'Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="enc"', "",
-    "--enc", "Content-Type: application/pgp-encrypted", "", "Version: 1",
-    "--enc", "Content-Type: application/octet-stream", "", "ciphertext", "--enc--", "",
-  ].join("\r\n")],
-  ["S/MIME encrypted", "Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB"],
-  ["S/MIME opaque signed", "Content-Type: application/pkcs7-mime; smime-type=signed-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB"],
-  ["legacy S/MIME", "Content-Type: application/x-pkcs7-mime\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB"],
-  ["inline armor", "Content-Type: text/plain\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nciphertext"],
-  ["CMS filename without a reliable MIME type", "Content-Type: application/octet-stream; name=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB"],
-  ["unknown malformed MIME", "Content-Type: multipart/mixed\r\n\r\nno boundary"],
-  ["incomplete raw MIME", "Content-Type: text/plain"],
-];
+const encryptedRaw = "Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB";
 
 describe("Encrypted message privacy", () => {
   it("getMessage keeps complete recipient and raw Cc lists for an explicit read", async () => {
@@ -244,8 +161,8 @@ describe("Encrypted message privacy", () => {
     for (const rawSource of [false, true]) {
       it(`withholds ${encrypted.label}, rawSource=${rawSource}, before any content or attachment access`, async () => {
         const mime = { ...encrypted, get allUserAttachments() { return assert.fail("attachment metadata must not be read"); } };
-        const { api, calls } = loadMessageTools({ mime, ...(rawSource ? { raw: protectedRawOriginals[1][1] } : {}) });
-        const result = await api.getMessage("message-1", "folder", true, "html", rawSource, true);
+        const { api, calls } = loadMessageTools({ mime, ...(rawSource ? { raw: encryptedRaw } : {}) });
+        const result = await api.getMessage("message-1", "folder", "html", rawSource, true);
         assert.equal(result.encryptedContentWithheld, true);
         assert.match(result.body, /Encrypted message content withheld/);
         assert.equal(result.bodyIsHtml, false);
@@ -269,8 +186,8 @@ describe("Encrypted message privacy", () => {
   });
 
   it("getMessages inherits withholding for each item", async () => {
-    const { api } = loadMessageTools({ mime: encryptedTrees[2], raw: protectedRawOriginals[1][1] });
-    const result = await api.getMessages([{ messageId: "message-1", folderPath: "folder" }], true, "text", true);
+    const { api } = loadMessageTools({ mime: encryptedTrees[2], raw: encryptedRaw });
+    const result = await api.getMessages([{ messageId: "message-1", folderPath: "folder" }], "text", true);
     assert.equal(result.messages[0].encryptedContentWithheld, true);
     assert.equal(result.succeeded, 1);
   });
@@ -279,7 +196,7 @@ describe("Encrypted message privacy", () => {
     const { api, calls } = loadMessageTools({ allowed: true, mime: {
       ...encryptedTrees[2], allUserAttachments: [{ name: "document.txt", contentType: "text/plain", size: 10 }],
     } });
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.body, "decrypted body");
     assert.notEqual(result.encryptedContentWithheld, true);
     assert.equal(result.attachments[0].name, "document.txt");
@@ -288,14 +205,14 @@ describe("Encrypted message privacy", () => {
 
   it("explicit opt-in permits raw mode", async () => {
     const { api, calls } = loadMessageTools({ allowed: true, mime: encryptedTrees[2], raw: "raw data" });
-    const result = await api.getMessage("message-1", "folder", false, "markdown", true);
+    const result = await api.getMessage("message-1", "folder", "markdown", true);
     assert.equal(result.rawSource, "raw data");
     assert.equal(calls.streams, 1);
   });
 
   it("ordinary mail and multipart/signed remain readable without opting in", async () => {
     const { api, calls } = loadMessageTools({ mime: { contentType: "multipart/signed", parts: [{ contentType: "text/plain", body: "signed text" }] } });
-    const result = await api.getMessage("message-1", "folder", false, "markdown");
+    const result = await api.getMessage("message-1", "folder", "markdown");
     assert.equal(result.body, "signed text");
     assert.equal(calls.options[0].examineEncryptedParts, false);
   });
@@ -311,19 +228,11 @@ describe("Encrypted message privacy", () => {
               isEncrypted, parts: [{ contentType: "text/plain", body: "signed content" }],
             }],
           } });
-          const result = await api.getMessage("message-1", "folder", false, "text");
+          const result = await api.getMessage("message-1", "folder", "text");
           assert.equal(result.encryptedContentWithheld === true, !allowed);
           if (allowed) assert.equal(result.body, "signed content");
           else assert.doesNotMatch(JSON.stringify(result), /signed content/);
           assert.equal(calls.options[0].examineEncryptedParts, allowed);
-          const replies = [
-            await api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true),
-            await api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true),
-          ];
-          for (const reply of replies) {
-            assertOriginalRefused(calls, reply);
-          }
-          assert.equal(calls.sends.length, 0);
         });
       }
     }
@@ -339,249 +248,9 @@ describe("Encrypted message privacy", () => {
 
   it("returns raw source without depending on MIME parsing", async () => {
     const { api, calls } = loadMessageTools({ mime: null });
-    const result = await api.getMessage("message-1", "folder", true, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, "Content-Type: text/plain\r\n\r\nvisible");
     assert.equal(calls.streams, 1);
-    assert.equal(calls.options.length, 0);
-  });
-
-  for (const tool of ["replyToMessage", "forwardMessage"]) {
-    const invoke = (api, skipReview) => tool === "replyToMessage"
-      ? api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, skipReview)
-      : api.forwardMessage("message-1", "folder", "recipient@example.test", "intro", false, undefined, undefined, undefined, undefined, skipReview);
-    for (const [label, raw] of protectedRawOriginals) {
-      for (const allowed of [false, true]) {
-        it(`${tool} refuses ${label} raw content before Gloda can run, opt-in=${allowed}`, async () => {
-          const { api, calls } = loadMessageTools({
-            allowed, raw,
-            mime: { contentType: "text/plain", body: "decrypted plaintext that Gloda must never produce" },
-          });
-          assertOriginalRefused(calls, await invoke(api, true));
-          assert.equal(calls.streams, 1);
-          assert.equal(calls.imports, 0, "The MIME module is not imported for protected or unknown raw content");
-          assert.equal(calls.options.length, 0, "Gloda/libmime must never receive a protected original");
-          assert.deepEqual(calls.order, ["raw"]);
-        });
-      }
-    }
-    for (const encrypted of encryptedTrees) {
-      for (const allowed of [false, true]) {
-        it(`${tool} refuses ${encrypted.label} before any native compose creation, opt-in=${allowed}`, async () => {
-          const mime = {
-            ...encrypted,
-            get allUserAttachments() { return assert.fail("Refused originals must not expose attachment metadata"); },
-          };
-          const { api, calls } = loadMessageTools({ mime, allowed });
-          assertOriginalRefused(calls, await invoke(api, true));
-          assert.equal(calls.streams, 1);
-          assert.equal(calls.options.length, 1);
-          assert.deepEqual(calls.order, ["raw", "import", "mime"], "Clear raw classification precedes the structured guard");
-        });
-      }
-    }
-    for (const [label, options] of [
-      ["missing MIME result", { mime: null }],
-      ["unclassified content type", { mime: { contentType: "text plain", body: "private body" } }],
-      ["MIME parser failure", { mimeError: new Error("MIME parser failed") }],
-      ["classification failure", { mime: { get contentType() { throw new Error("Classification failed"); } } }],
-      ["body extraction failure", { mime: { contentType: "text/plain", get body() { throw new Error("Body unavailable"); } } }],
-      ["missing structured body and unreadable raw", { mime: { contentType: "message/rfc822", parts: [] }, streamError: new Error("Raw unavailable") }],
-      ["missing structured body and missing raw", { mime: { contentType: "message/rfc822", parts: [] }, raw: "" }],
-    ]) {
-      for (const allowed of [false, true]) {
-        it(`${tool} refuses ${label} before any native compose creation, opt-in=${allowed}`, async () => {
-          const { api, calls } = loadMessageTools({ ...options, allowed });
-          assertOriginalRefused(calls, await invoke(api, true));
-          assert.equal(calls.options.length, options.streamError || options.raw === "" ? 0 : 1);
-          assert.equal(calls.order[0], "raw");
-        });
-      }
-    }
-    for (const allowed of [false, true]) {
-      it(`${tool} allows an ordinary original with opt-in=${allowed}`, async () => {
-        const { api, calls } = loadMessageTools({ allowed });
-        const result = await invoke(api, true);
-        assert.equal(result.success, true, result.error);
-        assert.equal(calls.sends.length, 1);
-        assert.match(calls.sends[0].body, /visible/);
-        assert.equal(calls.options.length, 1);
-        assert.equal(calls.options[0].examineEncryptedParts, false);
-        assert.equal(calls.streams, 1);
-        assert.deepEqual(calls.order, ["raw", "import", "mime"]);
-        assert.equal(calls.attachments.tempCreates.length, 1);
-        assert.equal(calls.attachments.writes.length, 1);
-        assert.ok(calls.attachments.fileAccesses.length > 0);
-      });
-      it(`${tool} allows clear raw classification of an empty structured original, opt-in=${allowed}`, async () => {
-        const { api, calls } = loadMessageTools({
-          allowed, mime: { contentType: "message/rfc822", parts: [] }, raw: "Content-Type: text/plain\r\n\r\nvisible",
-        });
-        const result = await invoke(api, true);
-        assert.equal(result.success, true, result.error);
-        assert.equal(calls.sends.length, 1);
-        assert.equal(calls.options.length, 1);
-        assert.equal(calls.options[0].examineEncryptedParts, false);
-        assert.equal(calls.streams, 1);
-      });
-    }
-    for (const unreadable of [false, true]) {
-      it(`${tool} rejects direct encrypted sends with pref off/unreadable=${unreadable}`, async () => {
-        const { api, calls } = loadMessageTools({ mime: encryptedTrees[2], unreadable });
-        const result = await invoke(api, true);
-        assertOriginalRefused(calls, result);
-      });
-      it(`${tool} rejects armor from plaintext coercion with pref off/unreadable=${unreadable}`, async () => {
-        const { api, calls } = loadMessageTools({
-          mime: { parts: [], coerceBodyToPlaintext: () => "-----BEGIN PGP MESSAGE-----\nciphertext" }, unreadable,
-        });
-        const result = await invoke(api, true);
-        assertOriginalRefused(calls, result);
-      });
-    }
-    it(`${tool} refuses armor from plaintext coercion even after explicit opt-in`, async () => {
-      const { api, calls } = loadMessageTools({
-        mime: { parts: [], coerceBodyToPlaintext: () => "-----BEGIN PGP MESSAGE-----\nciphertext" }, allowed: true,
-      });
-      const result = await invoke(api, true);
-      assertOriginalRefused(calls, result);
-    });
-    it(`${tool} refuses encrypted quoted content even after explicit opt-in`, async () => {
-      const { api, calls } = loadMessageTools({ mime: encryptedTrees[2], allowed: true });
-      const result = await invoke(api, true);
-      assertOriginalRefused(calls, result);
-    });
-    it(`${tool} leaves the review path available without MIME extraction`, async () => {
-      const { api, calls } = loadMessageTools({ mime: encryptedTrees[2] });
-      const result = await invoke(api, false);
-      assert.equal(result.success, true);
-      assert.equal(calls.reviews, 1);
-      assert.equal(calls.options.length, 0);
-      assert.equal(calls.sends.length, 0);
-    });
-  }
-});
-
-describe("Encrypted message privacy for automatic reply drafts", () => {
-  const invoke = api => api.replyToMessage("message-1", "folder", "intro", false, false,
-    undefined, undefined, undefined, undefined, undefined, false, true);
-
-  for (const encrypted of encryptedTrees) {
-    for (const unreadable of [false, true]) {
-      it(`refuses ${encrypted.label} before opening a draft window, pref unreadable=${unreadable}`, async () => {
-        const mime = {
-          ...encrypted,
-          get allUserAttachments() { return assert.fail("attachment metadata must not be read"); },
-        };
-        const { api, calls } = loadMessageTools({ mime, unreadable });
-        const result = await invoke(api);
-
-        assert.match(result.error, /encrypted.*blocked/i);
-        assert.equal(result.success, undefined);
-        assert.equal(calls.reviews, 0);
-        assert.equal(calls.sends.length, 0);
-        assert.equal(calls.streams, 1);
-        assert.equal(calls.options.length, 1);
-        assert.equal(calls.options[0].examineEncryptedParts, false);
-        assert.doesNotMatch(JSON.stringify(result), /decrypted body|protected subject|ciphertext/);
-      });
-    }
-
-    it(`refuses a native ${encrypted.label} draft even after explicit opt-in`, async () => {
-      const { api, calls } = loadMessageTools({ mime: encrypted, allowed: true });
-      const result = await invoke(api);
-
-      assert.match(result.error, /Automatic drafting.*blocked/);
-      assert.equal(result.success, undefined);
-      assert.equal(calls.reviews, 0);
-      assert.equal(calls.sends.length, 0);
-      assert.equal(calls.options.length, 1);
-      assert.equal(calls.options[0].examineEncryptedParts, false);
-    });
-  }
-
-  for (const unreadable of [false, true]) {
-    it(`refuses armor produced by plaintext coercion, pref unreadable=${unreadable}`, async () => {
-      const { api, calls } = loadMessageTools({
-        mime: { parts: [], coerceBodyToPlaintext: () => "-----BEGIN PGP MESSAGE-----\nciphertext" },
-        unreadable,
-      });
-      const result = await invoke(api);
-
-      assert.match(result.error, /encrypted.*blocked/i);
-      assert.equal(calls.reviews, 0);
-      assert.equal(calls.sends.length, 0);
-      assert.equal(calls.options[0].examineEncryptedParts, false);
-      assert.doesNotMatch(JSON.stringify(result), /ciphertext|protected subject/);
-    });
-  }
-
-  it("refuses drafting armor from plaintext coercion even after explicit opt-in", async () => {
-    const { api, calls } = loadMessageTools({
-      mime: { parts: [], coerceBodyToPlaintext: () => "-----BEGIN PGP MESSAGE-----\nciphertext" },
-      allowed: true,
-    });
-    const result = await invoke(api);
-
-    assert.match(result.error, /Automatic drafting.*blocked/);
-    assert.equal(result.success, undefined);
-    assert.equal(calls.reviews, 0);
-    assert.equal(calls.sends.length, 0);
-    assert.equal(calls.options[0].examineEncryptedParts, false);
-  });
-
-  for (const [label, options] of [
-    ["null MIME", { mime: null }],
-    ["unclassified content type", { mime: { contentType: "text plain", body: "unclassified private body" } }],
-    ["parser failure", { mimeError: new Error("MIME parser failed") }],
-    ["classification failure", { mime: { get contentType() { throw new Error("MIME classification failed"); } } }],
-  ]) {
-    for (const unreadable of [false, true]) {
-      it(`refuses ${label} before native composition, pref unreadable=${unreadable}`, async () => {
-        const { api, calls } = loadMessageTools({ ...options, unreadable });
-        const result = await invoke(api);
-
-        assert.equal(typeof result.error, "string");
-        assert.equal(result.success, undefined);
-        assert.equal(calls.reviews, 0);
-        assert.equal(calls.sends.length, 0);
-        assert.equal(calls.streams, 1);
-        assert.equal(calls.options.length, 1);
-        assert.equal(calls.options[0].examineEncryptedParts, false);
-        assert.doesNotMatch(JSON.stringify(result), /unclassified private body|protected subject/);
-      });
-    }
-  }
-
-  for (const unreadable of [false, true]) {
-    for (const mime of [
-      { contentType: "text/plain", body: "visible" },
-      { contentType: "multipart/signed", parts: [{ contentType: "text/plain", body: "signed content" }] },
-    ]) {
-      it(`permits native drafts of ${mime.contentType}, pref unreadable=${unreadable}`, async () => {
-        const { api, calls } = loadMessageTools({ mime, unreadable });
-        const result = await invoke(api);
-
-        assert.equal(result.success, true);
-        assert.equal(result.message, "Reply saved as draft");
-        assert.equal(calls.reviews, 1);
-        assert.equal(calls.sends.length, 0);
-        assert.equal(calls.options.length, 1);
-        assert.equal(calls.options[0].examineEncryptedParts, false);
-      });
-    }
-  }
-
-  it("keeps ordinary review available without privacy or MIME extraction", async () => {
-    const { api, calls } = loadMessageTools({
-      mime: encryptedTrees[2], unreadable: true, mimeError: new Error("MIME must not be requested for review"),
-    });
-    const result = await api.replyToMessage("message-1", "folder", "intro", false, false,
-      undefined, undefined, undefined, undefined, undefined, false, false);
-
-    assert.equal(result.success, true);
-    assert.equal(result.message, "Reply window opened");
-    assert.equal(calls.reviews, 1);
-    assert.equal(calls.sends.length, 0);
     assert.equal(calls.options.length, 0);
   });
 });
@@ -598,22 +267,12 @@ describe("Standalone inline PGP armor", () => {
     ["quoted line", `> ${header}`, false],
   ]) {
     for (const coerced of [false, true]) {
-      it(`${label} in parsed reads and direct sends, coerced=${coerced}`, async () => {
+      it(`${label} in parsed reads, coerced=${coerced}`, async () => {
         const mime = coerced ? { parts: [], coerceBodyToPlaintext: () => body } : { contentType: "text/plain", body };
-        const { api, calls } = loadMessageTools({ mime });
-        const result = await api.getMessage("message-1", "folder", false, "text");
+        const { api } = loadMessageTools({ mime });
+        const result = await api.getMessage("message-1", "folder", "text");
         assert.equal(result.encryptedContentWithheld === true, encrypted);
         if (!encrypted) assert.equal(result.body, body);
-        const sends = [
-          await api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true),
-          await api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true),
-        ];
-        for (const send of sends) {
-          if (encrypted) assertOriginalRefused(calls, send);
-          else assert.equal(send.success, true);
-        }
-        assert.equal(calls.sends.length, encrypted ? 0 : 2);
-        for (const send of calls.sends) assert.ok(send.body.includes(body));
       });
     }
     for (const [encoding, raw] of [
@@ -625,7 +284,7 @@ describe("Standalone inline PGP armor", () => {
       for (const rawSource of [false, true]) {
         it(`${label} through ${encoding}, rawSource=${rawSource}`, async () => {
           const { api } = loadMessageTools({ raw, mime: { parts: [] } });
-          const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+          const result = await api.getMessage("message-1", "folder", "text", rawSource);
           assert.equal(result.encryptedContentWithheld === true, encrypted);
           if (!encrypted) assert.equal(rawSource ? result.rawSource : result.body, rawSource ? raw : body);
         });
@@ -634,7 +293,7 @@ describe("Standalone inline PGP armor", () => {
   }
 });
 
-describe("Mixed MIME primary bodies in reads and direct quoting", () => {
+describe("Mixed MIME primary bodies in reads", () => {
   for (const mainIsHtml of [false, true]) {
     it(`keeps the primary body ahead of an opposite-format footer, HTML main=${mainIsHtml}`, async () => {
       const mainType = mainIsHtml ? "text/html" : "text/plain";
@@ -651,25 +310,13 @@ describe("Mixed MIME primary bodies in reads and direct quoting", () => {
         : loadMessageTools({ mime });
 
       for (const format of ["text", "markdown", "html"]) {
-        const result = await api.getMessage("message-1", "folder", false, format);
+        const result = await api.getMessage("message-1", "folder", format);
         assert.match(result.body, /Main discussion/);
         assert.match(result.body, /Continued discussion/);
         assert.doesNotMatch(result.body, /Unsubscribe footer/);
         assert.equal(result.bodyIsHtml, mainIsHtml && format === "html");
       }
-      const reply = await api.replyToMessage("message-1", "folder", "intro", false, false,
-        undefined, undefined, undefined, undefined, undefined, true);
-      const forward = await api.forwardMessage("message-1", "folder", "to@example.test", "intro", false,
-        undefined, undefined, undefined, undefined, true);
-      assert.equal(reply.success, true);
-      assert.equal(forward.success, true);
-      assert.equal(calls.sends.length, 2);
-      for (const fields of calls.sends) {
-        assert.match(fields.body, /Main discussion/);
-        assert.match(fields.body, /Continued discussion/);
-        assert.doesNotMatch(fields.body, /Unsubscribe footer|<p>/);
-      }
-      assert.equal(calls.streams, 5);
+      assert.equal(calls.streams, 3);
     });
   }
 });
@@ -693,7 +340,7 @@ describe("Encryption classification of joined MIME bodies", () => {
           : loadMessageTools({ mime, allowed });
         assert.equal(api.classifyMimeMessageEncryption(mime), "clear", "individual fragments have no complete armor marker");
         for (const format of ["text", "markdown", "html"]) {
-          const result = await api.getMessage("message-1", "folder", false, format);
+          const result = await api.getMessage("message-1", "folder", format);
           assert.equal(result.encryptedContentWithheld === true, !allowed);
           if (allowed) assert.match(result.body, /-----BEGIN PGP MESSAGE-----/);
           else {
@@ -702,15 +349,7 @@ describe("Encryption classification of joined MIME bodies", () => {
             assert.doesNotMatch(JSON.stringify(result), /ciphertext|protected subject/);
           }
         }
-        const results = [
-          await api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true),
-          await api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true),
-        ];
-        for (const result of results) {
-          assertOriginalRefused(calls, result);
-        }
-        assert.equal(calls.sends.length, 0);
-        assert.equal(calls.streams, 5);
+        assert.equal(calls.streams, 3);
       });
     }
   }
@@ -728,7 +367,7 @@ describe("Encryption classification of joined MIME bodies", () => {
     const { api, calls } = loadHtmlFixture(joined.slice(0, cap), () => documentTree([elementNode("p", [textNode("prefix")])]), { mime });
     assert.equal(api.classifyMimeMessageEncryption(mime), "clear");
     for (const format of ["text", "markdown", "html"]) {
-      assert.equal((await api.getMessage("message-1", "folder", false, format)).encryptedContentWithheld, true);
+      assert.equal((await api.getMessage("message-1", "folder", format)).encryptedContentWithheld, true);
     }
     assert.equal(calls.streams, 3);
   });
@@ -740,7 +379,7 @@ describe("Encryption classification of joined MIME bodies", () => {
         { contentType: "text/html", body: "MESSAGE-----</p><p>ciphertext</p>" },
       ],
     }, DOMParser: class { parseFromString() { throw Error("parser failed"); } } });
-    assert.equal((await api.getMessage("message-1", "folder", false, "html")).encryptedContentWithheld, true);
+    assert.equal((await api.getMessage("message-1", "folder", "html")).encryptedContentWithheld, true);
     assert.equal(calls.streams, 1);
   });
 });
@@ -752,13 +391,8 @@ describe("Oversized HTML encryption classification", () => {
     ["armor after the cut", `<p>${" ".repeat(cap)}the delimiter is ${header}</p>`],
     ["armor split by the cut", `<p>${" ".repeat(cap - 3 - 12)}${header} is the delimiter.</p>`],
   ];
-  const directSends = api => Promise.all([
-    api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true),
-    api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true),
-  ]);
-
   for (const [label, html] of bodies) {
-    it(`withholds ${label} in structured reads and direct sends before exposing content`, async () => {
+    it(`withholds ${label} in structured reads before exposing content`, async () => {
       const mime = {
         contentType: "multipart/mixed", parts: [{ contentType: "text/html", body: html }],
         get allUserAttachments() { return assert.fail("must classify before attachments"); },
@@ -766,14 +400,12 @@ describe("Oversized HTML encryption classification", () => {
       const { api, calls } = loadHtmlFixture(html.slice(0, cap), () => documentTree([elementNode("p", [textNode("visible")])]), { mime });
       assert.equal(api.hasInlinePgpArmor(html), false, "the full raw source has no standalone armor line");
       for (const format of ["text", "markdown", "html"]) {
-        const result = await api.getMessage("message-1", "folder", true, format);
+        const result = await api.getMessage("message-1", "folder", format);
         assert.equal(result.encryptedContentWithheld, true);
         assert.equal(result.subject, "[Encrypted message]");
       }
-      assert.equal((await api.getMessage("message-1", "folder", false, "html", true)).rawSource, "Content-Type: text/plain\r\n\r\nvisible");
-      for (const send of await directSends(api)) assertOriginalRefused(calls, send);
-      assert.equal(calls.streams, 6);
-      assert.equal(calls.sends.length, 0);
+      assert.equal((await api.getMessage("message-1", "folder", "html", true)).rawSource, "Content-Type: text/plain\r\n\r\nvisible");
+      assert.equal(calls.streams, 4);
     });
 
     for (const [encoding, raw] of [
@@ -784,7 +416,7 @@ describe("Oversized HTML encryption classification", () => {
       it(`withholds ${label} through ${encoding} raw MIME recovery and raw output`, async () => {
         const { api, calls } = loadMessageTools({ raw, mime: { parts: [] } });
         for (const rawSource of [false, true]) {
-          const result = await api.getMessage("message-1", "folder", false, "markdown", rawSource);
+          const result = await api.getMessage("message-1", "folder", "markdown", rawSource);
           assert.equal(result.encryptedContentWithheld, true);
           assert.equal(result.rawSource, undefined);
         }
@@ -799,22 +431,20 @@ describe("Oversized HTML encryption classification", () => {
     const html = `${prefix} is the delimiter.</p>`;
     assert.equal(prefix.length, cap);
     assert.equal(html.includes(header), false);
-    const { api, calls } = loadHtmlFixture(prefix, () => documentTree([elementNode("p", [textNode(header)])]), {
+    const { api } = loadHtmlFixture(prefix, () => documentTree([elementNode("p", [textNode(header)])]), {
       mime: { contentType: "text/html", body: html },
     });
     assert.equal(api.hasInlinePgpArmor(api.stripHtml(html)), true, "the cutoff does create a standalone line in presentation");
     for (const format of ["text", "markdown", "html"]) {
-      const result = await api.getMessage("message-1", "folder", false, format);
+      const result = await api.getMessage("message-1", "folder", format);
       assert.notEqual(result.encryptedContentWithheld, true);
       assert.equal(result.body, format === "html" ? html : `${header}\n\n[Message body truncated at 2 MiB]`);
     }
-    for (const send of await directSends(api)) assertOriginalRefused(calls, send);
-    assert.equal(calls.sends.length, 0);
 
     const raw = `Content-Type: text/html\n\n${html}`;
     const fallback = loadHtmlFixture(prefix, () => documentTree([elementNode("p", [textNode(header)])]), { raw, mime: { parts: [] } }).api;
     assert.equal(fallback.classifyRawMessageEncryption(raw), "clear");
-    const recovered = await fallback.getMessage("message-1", "folder", false, "text");
+    const recovered = await fallback.getMessage("message-1", "folder", "text");
     assert.equal(recovered.encryptedContentWithheld, true);
     assert.match(recovered.body, /could not be determined/);
   });
@@ -822,18 +452,13 @@ describe("Oversized HTML encryption classification", () => {
   it("keeps standalone-line detection for HTML at and below the cap", async () => {
     for (const [text, encrypted] of [[header, true], [`${header} is the delimiter.`, false]]) {
       const html = `<p>${text}</p>`;
-      const { api, calls } = loadHtmlFixture(html, () => documentTree([elementNode("p", [textNode(text)])]), {
+      const { api } = loadHtmlFixture(html, () => documentTree([elementNode("p", [textNode(text)])]), {
         mime: { contentType: "text/html", body: html },
       });
       for (const format of ["text", "markdown"]) {
-        const result = await api.getMessage("message-1", "folder", false, format);
+        const result = await api.getMessage("message-1", "folder", format);
         assert.equal(result.encryptedContentWithheld === true, encrypted);
       }
-      for (const send of await directSends(api)) {
-        if (encrypted) assertOriginalRefused(calls, send);
-        else assert.equal(send.success, true);
-      }
-      assert.equal(calls.sends.length, encrypted ? 0 : 2);
       const exactCap = html + " ".repeat(cap - html.length);
       assert.equal(api.hasInlinePgpArmor(text, exactCap), encrypted);
     }
@@ -845,7 +470,7 @@ describe("Oversized HTML encryption classification", () => {
     const { api } = loadMessageTools({ mime: { contentType: "text/html", body: html } });
     assert.equal(api.classifyMimeMessageEncryption({ contentType: "text/html", body: html }), "encrypted");
     const allowed = loadMessageTools({ allowed: true, mime: { contentType: "text/html", body: html } }).api;
-    const result = await allowed.getMessage("message-1", "folder", false, "html");
+    const result = await allowed.getMessage("message-1", "folder", "html");
     assert.notEqual(result.encryptedContentWithheld, true);
     assert.equal(result.body, html);
   });
@@ -883,8 +508,6 @@ describe("Encryption classification before raw output or body fallback", () => {
     ["ambiguous extended smime type", "Content-Type: application/pkcs7-mime; smime-type=signed-data; smime-type*=utf-8''enveloped-data\n\nbytes"],
   ];
   for (const [label, raw] of [...encrypted, ...unknown]) {
-    // Read safety can recover these ordinary malformed messages. S4 keeps
-    // refusing the same fixtures under its stricter send classification below.
     const recoverable = ["missing boundary", "unterminated multipart", "malformed child", "malformed base64",
       "truncated base64", "malformed quoted-printable"].includes(label);
     for (const rawSource of [false, true]) {
@@ -893,7 +516,7 @@ describe("Encryption classification before raw output or body fallback", () => {
           contentType: "message/rfc822", parts: [],
           get allUserAttachments() { return recoverable ? [] : assert.fail("must classify before attachments"); },
         } });
-        const result = await api.getMessage("message-1", "folder", true, "text", rawSource, true);
+        const result = await api.getMessage("message-1", "folder", "text", rawSource, true);
         if (recoverable) {
           assert.equal(result.error, undefined);
           assert.equal(result.encryptedContentWithheld, undefined);
@@ -911,30 +534,12 @@ describe("Encryption classification before raw output or body fallback", () => {
         assert.equal(calls.options.length, 0);
       });
     }
-    for (const allowed of [false, true]) {
-      it(`direct replies and forwards refuse ${label} with empty structured MIME, opt-in=${allowed}`, async () => {
-        const { api, calls } = loadMessageTools({
-          allowed, raw, mime: {
-            contentType: "message/rfc822", parts: [],
-            get allUserAttachments() { return assert.fail("Refused raw content must not expose attachment metadata"); },
-          },
-        });
-        const results = [
-          await api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true),
-          await api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true),
-        ];
-        for (const result of results) assertOriginalRefused(calls, result);
-        assert.equal(calls.streams, 2);
-        assert.equal(calls.options.length, 0);
-        assert.equal(calls.imports, 0);
-      });
-    }
   }
 
   it("retains normal complete raw and fallback bodies without opting in", async () => {
     const { api } = loadMessageTools({ raw: plain, mime: { parts: [] } });
-    assert.equal((await api.getMessage("message-1", "folder", false, "text", false)).body, "visible");
-    assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, plain);
+    assert.equal((await api.getMessage("message-1", "folder", "text", false)).body, "visible");
+    assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, plain);
   });
 
   for (const newline of ["\n", "\r\n"]) {
@@ -949,7 +554,7 @@ describe("Encryption classification before raw output or body fallback", () => {
             ].join(newline);
             // The raw classifier also checks the HTML part's visible text.
             const { api } = loadHtmlFixture("<p>Hello</p>", () => documentTree([elementNode("p", [textNode("Hello")])]), { raw, mime: { parts: [] } });
-            const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+            const result = await api.getMessage("message-1", "folder", "text", rawSource);
             assert.equal(result.error, undefined);
             assert.notEqual(result.encryptedContentWithheld, true);
             assert.equal(rawSource ? result.rawSource : result.body, rawSource ? raw : "Hello");
@@ -969,13 +574,13 @@ describe("Encryption classification before raw output or body fallback", () => {
     let raw = plain;
     for (let index = 0; index < 12; index++) raw = `Content-Type: multipart/mixed; boundary=b${index}\n\n--b${index}\n${raw}\n--b${index}--\n`;
     const { api } = loadMessageTools({ raw, mime: { parts: [] } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, raw);
   });
 
   it("returns a read error when the complete stream cannot be read", async () => {
     const { api } = loadMessageTools({ mime: { parts: [] }, streamError: new Error("unreadable") });
-    const result = await api.getMessage("message-1", "folder", true, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.error, "Failed to get message");
     assert.equal(result.encryptedContentWithheld, undefined);
   });
@@ -988,8 +593,8 @@ describe("Encryption classification before raw output or body fallback", () => {
   it("allows inline armor in fallback and raw mode only after the opt-in", async () => {
     const raw = encrypted[0][1];
     const { api } = loadMessageTools({ raw, mime: { parts: [] }, allowed: true });
-    assert.equal((await api.getMessage("message-1", "folder", false, "text")).body, armor);
-    assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
+    assert.equal((await api.getMessage("message-1", "folder", "text")).body, armor);
+    assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
   });
 
   for (const type of [
@@ -1000,7 +605,7 @@ describe("Encryption classification before raw output or body fallback", () => {
       it(`withholds S/MIME smime-type=${type || "missing"}, rawSource=${rawSource}`, async () => {
         const raw = `Content-Type: application/pkcs7-mime${type ? `; smime-type=${type}` : ""}\nContent-Transfer-Encoding: base64\n\nY21z`;
         const { api } = loadMessageTools({ raw, mime: { contentType: "message/rfc822", parts: [] } });
-        const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+        const result = await api.getMessage("message-1", "folder", "text", rawSource);
         assert.equal(result.encryptedContentWithheld, true);
         assert.equal(result.rawSource, undefined);
       });
@@ -1274,10 +879,6 @@ describe("Message text conversion", () => {
       assert.equal(result.bodyIsHtml, false);
     }
     assert.equal(api.extractFormattedBody({ contentType: "text/html", body: html }, "html").body, html);
-    api.escapeHtml = value => value.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    api.formatBodyHtml = value => value;
-    vm.runInContext(snippet("COMPOSE HTML FRAGMENT"), api);
-    assert.equal(api.formatBodyFragmentHtml(html, true), "Before<br><br>[Message body truncated at 2 MiB]");
   });
   it("retains readable capped text with a truncation note and bounded output", () => {
     const limit = 2 * 1024 * 1024;
@@ -1339,11 +940,11 @@ describe("Message text conversion", () => {
       const raw = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + Buffer.from(body).toString("base64");
       const { api } = loadMessageTools({ mime, raw });
       for (const format of ["markdown", "text", "html", undefined]) {
-        const result = await api.getMessage("message-1", "folder", false, format);
+        const result = await api.getMessage("message-1", "folder", format);
         assert.equal(result.body, !format || format === "markdown" ? expected : body);
         assert.equal(result.bodyIsHtml, false);
       }
-      assert.equal((await api.getMessage("message-1", "folder", false, "markdown", true)).rawSource, raw);
+      assert.equal((await api.getMessage("message-1", "folder", "markdown", true)).rawSource, raw);
     });
   }
   it("escapes image openers after the existing invisible-character removal", async () => {
@@ -1351,7 +952,7 @@ describe("Message text conversion", () => {
     for (const mime of [{ contentType: "text/plain", body }, { parts: [] }]) {
       const raw = "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: base64\n\n" + Buffer.from(body).toString("base64");
       const { api } = loadMessageTools({ mime, raw });
-      const result = await api.getMessage("message-1", "folder", false, "markdown");
+      const result = await api.getMessage("message-1", "folder", "markdown");
       assert.equal(result.body, "\\![pixel](https://tracker.test/p)");
     }
   });
@@ -1439,10 +1040,10 @@ describe("Message text conversion", () => {
     assert.equal(api.stripHtml(html), "before\nafter");
     assert.equal(api.htmlToMarkdown(html), "before\nafter");
   });
-  it("separates table cells and rows in message reads and direct reply/forward quotations", async () => {
+  it("separates table cells and rows in message reads", async () => {
     const html = htmlDocument('<table><tr><th>Field</th><th>Value</th></tr><tr><td>Account</td><td>123</td></tr><tr><td>Total</td><td>45</td></tr></table>');
     const expected = "Field Value\nAccount 123\nTotal 45";
-    const { api, calls } = loadHtmlFixture(html, () => documentTree([
+    const { api } = loadHtmlFixture(html, () => documentTree([
       elementNode("table", [elementNode("tbody", [
         elementNode("tr", [elementNode("th", [textNode("Field")]), elementNode("th", [textNode("Value")])]),
         elementNode("tr", [elementNode("td", [textNode("Account")]), elementNode("td", [textNode("123")])]),
@@ -1450,14 +1051,10 @@ describe("Message text conversion", () => {
       ])]),
     ]), { mime: { contentType: "text/html", body: html } });
     for (const format of ["text", "markdown"]) {
-      const result = await api.getMessage("message-1", "folder", false, format);
+      const result = await api.getMessage("message-1", "folder", format);
       assert.equal(result.body, expected);
       assert.notEqual(result.encryptedContentWithheld, true);
     }
-    assert.equal((await api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true)).success, true);
-    assert.equal((await api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true)).success, true);
-    assert.ok(calls.sends[0].body.includes("> Field Value\n> Account 123\n> Total 45"));
-    assert.ok(calls.sends[1].body.includes(expected));
   });
   it("keeps explicitly requested HTML unchanged", () => {
     const { api } = loadMessageTools();
@@ -1530,8 +1127,6 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       "Content-Type: text/plain; charset=utf-8", "", "intro", "-----BEGIN PGP MESSAGE-----", "", "hQEM", "-----END PGP MESSAGE-----",
     ] },
   ];
-  const reply = api => api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true);
-  const forward = api => api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true);
   const assertNoDecryption = calls => {
     for (const options of calls.options) assert.equal(options.examineEncryptedParts, false);
   };
@@ -1539,7 +1134,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
   for (const protocol of [PGP_SIGNATURE, PKCS7_SIGNATURE, "application/x-pkcs7-signature"]) {
     it(`reads a flagged empty clear-signed container from the raw message, protocol=${protocol}`, async () => {
       const { api, calls } = loadMessageTools({ mime: signedContainer([], { protocol }), raw: signedRaw(mixedPart, protocol) });
-      const result = await api.getMessage("message-1", "folder", false, "markdown");
+      const result = await api.getMessage("message-1", "folder", "markdown");
       assert.equal(result.body, SIGNED_TEXT);
       assert.equal(result.subject, "protected subject");
       assert.notEqual(result.encryptedContentWithheld, true);
@@ -1556,7 +1151,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
   it("returns the raw source of flagged clear-signed mail with a single read", async () => {
     const raw = signedRaw(plainPart);
     const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw });
-    const result = await api.getMessage("message-1", "folder", false, "markdown", true);
+    const result = await api.getMessage("message-1", "folder", "markdown", true);
     assert.equal(result.rawSource, raw);
     assert.equal(calls.streams, 1);
     assert.equal(calls.options.length, 0);
@@ -1567,30 +1162,13 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     const { api, calls } = loadMessageTools({
       mime: signedContainer([{ contentType: "text/plain", body: SIGNED_TEXT }], { isEncrypted: false }), raw: signedRaw(plainPart),
     });
-    const result = await api.getMessage("message-1", "folder", false, "markdown");
+    const result = await api.getMessage("message-1", "folder", "markdown");
     assert.equal(result.body, SIGNED_TEXT);
     assert.equal(calls.options.length, 1);
     // The signed-message raw checks run on every Thunderbird version.
     assert.equal(calls.streams, 1);
     assertNoDecryption(calls);
   });
-
-  for (const allowed of [false, true]) {
-    for (const protocol of [PGP_SIGNATURE, PKCS7_SIGNATURE, "application/x-pkcs7-signature"]) {
-      it(`replies to and forwards flagged clear-signed mail directly, ${protocol}, opt-in=${allowed}`, async () => {
-        const { api, calls } = loadMessageTools({
-          allowed, mime: signedContainer([], { protocol }), raw: signedRaw(plainPart, protocol),
-        });
-        for (const result of [await reply(api), await forward(api)]) assert.equal(result.success, true, result.error);
-        assert.equal(calls.sends.length, 2);
-        for (const sent of calls.sends) assert.match(sent.body, /signed text/);
-        assert.doesNotMatch(calls.sends[1].body, /PGP SIGNATURE/);
-        assert.equal(calls.streams, 2);
-        assert.equal(calls.options.length, 2);
-        assertNoDecryption(calls);
-      });
-    }
-  }
 
   it("withholds oversized signed HTML when the complete content cannot be verified", async () => {
     const cap = 2 * 1024 * 1024;
@@ -1600,18 +1178,11 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       () => documentTree([elementNode("p", [textNode("visible prefix")])]), {
         mime: signedContainer([]), raw,
       });
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.encryptedContentWithheld, true);
     assert.match(result.body, /could not be determined/);
     assert.equal(calls.streams, 1);
     assert.equal(calls.options.length, 0);
-    assert.equal(calls.sends.length, 0);
-  });
-
-  it("refuses a direct forward that would drop the signed message's attachments", async () => {
-    const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(mixedPart) });
-    assert.match((await forward(api)).error, /cannot include its attachments/);
-    assert.equal(calls.sends.length, 0);
   });
 
   for (const { label, part } of nestedEncryptedRaws) {
@@ -1619,19 +1190,12 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       const raw = signedRaw(part);
       const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw });
       for (const rawSource of [false, true]) {
-        const result = await api.getMessage("message-1", "folder", false, "text", rawSource, true);
+        const result = await api.getMessage("message-1", "folder", "text", rawSource, true);
         assert.equal(result.encryptedContentWithheld, true);
         assert.equal(result.rawSource, undefined);
         assert.equal(result.attachments.length, 0);
         assert.doesNotMatch(JSON.stringify(result), /signed text|intro|ciphertext|hQEM|protected subject/);
       }
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-      assert.equal(calls.sends.length, 0);
-      assertNoDecryption(calls);
-    });
-    it(`refuses a signed wrapper containing ${label} despite encrypted-read opt-in`, async () => {
-      const { api, calls } = loadMessageTools({ allowed: true, mime: signedContainer([]), raw: signedRaw(part) });
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
       assertNoDecryption(calls);
     });
   }
@@ -1654,11 +1218,11 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     }] } },
   ];
   for (const { label, mime } of flaggedTrees) {
-    it(`withholds ${label} in reads and after the direct-send raw check`, async () => {
+    it(`withholds ${label} in structured reads`, async () => {
       // The raw source is clear; only the structural classification may decide here.
       const { api, calls } = loadMessageTools({ mime, raw: signedRaw(plainPart) });
       for (const rawSource of [false, true]) {
-        const result = await api.getMessage("message-1", "folder", true, "html", rawSource, true);
+        const result = await api.getMessage("message-1", "folder", "html", rawSource, true);
         if (rawSource) {
           assert.equal(result.rawSource, signedRaw(plainPart));
           continue;
@@ -1666,23 +1230,14 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
         assert.equal(result.encryptedContentWithheld, true);
         assert.doesNotMatch(JSON.stringify(result), /decrypted body|signed text|protected subject/);
       }
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-      assert.equal(calls.streams, 4);
-      assert.equal(calls.sends.length, 0);
-      assertNoDecryption(calls);
-    });
-    it(`refuses ${label} despite encrypted-read opt-in`, async () => {
-      const { api, calls } = loadMessageTools({ allowed: true, mime, raw: signedRaw(plainPart) });
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
       assert.equal(calls.streams, 2);
       assertNoDecryption(calls);
     });
   }
 
   it("withholds the raw path when the raw message cannot be read", async () => {
-    const { api, calls } = loadMessageTools({ mime: signedContainer([]), streamError: new Error("stream failed") });
-    assert.equal((await api.getMessage("message-1", "folder", false, "text")).error, "Failed to get message");
-    assertOriginalRefused(calls, await reply(api));
+    const { api } = loadMessageTools({ mime: signedContainer([]), streamError: new Error("stream failed") });
+    assert.equal((await api.getMessage("message-1", "folder", "text")).error, "Failed to get message");
   });
 
   const ZWSP_ARMOR_PART = ["Content-Type: text/plain; charset=utf-8", "", "intro", "\xE2\x80\x8B-----BEGIN PGP MESSAGE-----", "", "hQEM", "-----END PGP MESSAGE-----"];
@@ -1694,26 +1249,24 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     { label: "armor split into HTML paragraphs", load: options => loadHtmlFixture(ARMOR_HTML, armorHtmlTree, { ...options, raw: signedRaw(HTML_ARMOR_PART) }) },
   ];
   for (const { label, load } of hiddenArmorCases) {
-    it(`withholds signed mail with ${label} in every format and direct send`, async () => {
+    it(`withholds signed mail with ${label} in every format`, async () => {
       const { api, calls } = load({ mime: signedContainer([]) });
       for (const format of ["text", "markdown", "html"]) {
-        const result = await api.getMessage("message-1", "folder", false, format);
+        const result = await api.getMessage("message-1", "folder", format);
         assert.equal(result.encryptedContentWithheld, true, format);
         assert.doesNotMatch(JSON.stringify(result), /hQEM|intro/);
       }
       // Raw source output depends on the raw classifier alone.
-      const rawResult = await api.getMessage("message-1", "folder", false, "text", true);
+      const rawResult = await api.getMessage("message-1", "folder", "text", true);
       assert.equal(rawResult.encryptedContentWithheld, true);
       assert.equal(rawResult.rawSource, undefined);
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-      assert.equal(calls.sends.length, 0);
       assertNoDecryption(calls);
     });
     it(`re-checks the extracted fallback body for ${label} even if raw classification passed`, async () => {
       const { api } = load({ mime: signedContainer([]) });
       api.classifyRawMessageEncryption = () => "clear";
       for (const format of ["text", "markdown", "html"]) {
-        const result = await api.getMessage("message-1", "folder", false, format);
+        const result = await api.getMessage("message-1", "folder", format);
         assert.equal(result.encryptedContentWithheld, true, format);
         assert.doesNotMatch(JSON.stringify(result), /hQEM/);
       }
@@ -1726,7 +1279,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     assert.equal(api.classifyRawMessageEncryption(`Content-Type: text/plain\r\n\r\n${armored}`), "encrypted");
     assert.equal(api.classifyRawMessageEncryption(signedRaw(["Content-Type: text/plain", "", armored])), "encrypted");
     assert.equal(api.classifyMimeMessageEncryption({ contentType: "text/plain", body: armored }), "encrypted");
-    assert.equal((await api.getMessage("message-1", "folder", false, "text")).encryptedContentWithheld, true);
+    assert.equal((await api.getMessage("message-1", "folder", "text")).encryptedContentWithheld, true);
     assert.equal(api.hasInlinePgpBodyArmor({ contentType: "text/plain", body: "" }, armored), true);
   });
 
@@ -1747,28 +1300,16 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
 
   it("lists attached messages from the raw message like Gloda does", async () => {
     const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(attachedMessagePart) });
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.body, SIGNED_TEXT);
     assert.deepEqual(JSON.parse(JSON.stringify(result.attachments)), [
       { name: "earlier.eml", contentType: "message/rfc822", size: "Subject: earlier\r\n\r\nearlier body".length, isInline: false },
     ]);
   });
 
-  for (const { label, part } of [
-    { label: "an attached message without a disposition", part: attachedMessagePart.map(line => line.startsWith("Content-Disposition") ? "X-Note: none" : line) },
-    { label: "a Content-ID image without a filename", part: relatedPart() },
-  ]) {
-    it(`refuses a direct forward that would drop ${label}`, async () => {
-      const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(part) });
-      assert.match((await forward(api)).error, /cannot include its attachments/);
-      assert.equal(calls.sends.length, 0);
-      assert.equal((await reply(api)).success, true);
-    });
-  }
-
   it("lists raw inline images only when the caller asks for them", async () => {
     const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(relatedPart()) });
-    const plain = await api.getMessage("message-1", "folder", false, "text");
+    const plain = await api.getMessage("message-1", "folder", "text");
     assert.equal(plain.body, SIGNED_TEXT);
     // Same rule as the Gloda path without the opt-in: related images are inline entries.
     assert.deepEqual(JSON.parse(JSON.stringify(plain.attachments)), [
@@ -1776,7 +1317,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     ]);
     assert.equal(plain.inlineImageContent, undefined);
 
-    const withImages = await api.getMessage("message-1", "folder", false, "text", false, true);
+    const withImages = await api.getMessage("message-1", "folder", "text", false, true);
     const [image] = withImages.attachments;
     assert.equal(image.contentType, "image/png");
     assert.equal(image.contentId, "img1");
@@ -1790,49 +1331,22 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
   it("applies the per-image base64 limit to raw inline images", async () => {
     const big = Buffer.alloc(800 * 1024, 1).toString("base64").match(/.{1,76}/g).join("\r\n");
     const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(relatedPart(big)) });
-    const result = await api.getMessage("message-1", "folder", false, "text", false, true);
+    const result = await api.getMessage("message-1", "folder", "text", false, true);
     assert.equal(result.attachments[0].mcpImage.status, "skipped");
     assert.match(result.attachments[0].mcpImage.reason, /limit/);
     assert.equal(result.inlineImageContent.included, 0);
   });
 
-  it("saves raw-path attachments from the decoded bytes without a part fetch", async () => {
-    const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(mixedPart) });
-    const written = [];
-    const makeFile = filePath => ({
-      path: filePath,
-      append(name) { this.path += `/${name}`; },
-      clone() { return makeFile(this.path); },
-      create() {}, createUnique() {}, remove() {},
-      exists: () => true, isDirectory: () => true,
-    });
-    api.Services.dirsvc = { get: () => makeFile("/tmp") };
-    api.Ci.nsIFile = { DIRECTORY_TYPE: 1, NORMAL_FILE_TYPE: 0 };
-    api.NetUtil = { newChannel: () => assert.fail("raw-path attachments must not be fetched") };
-    api.Cc["@mozilla.org/network/file-output-stream;1"] = { createInstance: () => ({ init(file) { this.file = file; }, close() {} }) };
-    api.Cc["@mozilla.org/binaryoutputstream;1"] = { createInstance: () => ({
-      setOutputStream(stream) { this.stream = stream; },
-      writeByteArray(bytes, length) { written.push({ path: this.stream.file.path, data: Buffer.from(bytes.slice(0, length)).toString("latin1") }); },
-      close() {},
-    }) };
-    const result = await api.getMessage("message-1", "folder", true, "text");
-    assert.equal(result.attachments[0].error, undefined);
-    assert.equal(result.attachments[0].filePath, "/tmp/thunderbird-mcp/message_1/report.pdf");
-    assert.deepEqual(written, [{ path: "/tmp/thunderbird-mcp/message_1/report.pdf", data: "%PDF-" }]);
-  });
-
   it("withholds signed mail whose raw message exceeds the read cap", async () => {
-    const { api, calls } = loadMessageTools({ mime: signedContainer([]) });
+    const { api } = loadMessageTools({ mime: signedContainer([]) });
     const limits = [];
     api.readMessageStreamFully = (_stream, maxBytes) => {
       limits.push(maxBytes);
       throw Object.assign(new Error("message too large"), { isStreamSizeLimit: true });
     };
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.match(result.error, /message too large/);
-    assertOriginalRefused(calls, await reply(api));
-    assert.deepEqual(limits, [50 * 1024 * 1024, 50 * 1024 * 1024]);
-    assert.equal(calls.sends.length, 0);
+    assert.deepEqual(limits, [50 * 1024 * 1024]);
   });
 
   // libmime renders message/news, non-base64 *.eml attachments and untyped
@@ -1879,37 +1393,31 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
         const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw });
         // A name-typed part is withheld as "unknown" before its content is read.
         assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), wrapper.nameTyped ? "unknown" : "encrypted");
-        for (const [saveAttachments, rawSource] of [[false, false], [true, false], [false, true]]) {
-          const result = await api.getMessage("message-1", "folder", saveAttachments, "text", rawSource, true);
+        for (const rawSource of [false, true]) {
+          const result = await api.getMessage("message-1", "folder", "text", rawSource, true);
           assert.equal(result.encryptedContentWithheld, true);
           assert.equal(result.rawSource, undefined);
           assert.equal(result.attachments.length, 0);
           assert.doesNotMatch(JSON.stringify(result), /signed text|MIIB|hQEM|LS0t/);
         }
-        for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-        assert.equal(calls.sends.length, 0);
         assertNoDecryption(calls);
       });
     }
     if (wrapper.nameTyped) continue;
     it(`keeps a clear embedded message in ${wrapper.label} readable`, async () => {
       const raw = signedRaw(wrapper.wrap(CLEAR_INNER_MESSAGE));
-      const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw });
-      const result = await api.getMessage("message-1", "folder", false, "text");
+      const { api } = loadMessageTools({ mime: signedContainer([]), raw });
+      const result = await api.getMessage("message-1", "folder", "text");
       assert.equal(result.body, SIGNED_TEXT);
       assert.deepEqual(JSON.parse(JSON.stringify(result.attachments)), wrapper.listed(CLEAR_INNER_MESSAGE));
-      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
-      assert.equal((await reply(api)).success, true);
-      // A direct forward cannot carry the embedded message, so it is refused.
-      assert.match((await forward(api)).error, /cannot include its attachments/);
-      assert.equal(calls.sends.length, 1);
+      assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
     });
   }
 
   it("does not take an untyped digest child as the body", async () => {
     const digestOnly = ['Content-Type: multipart/digest; boundary="dig"', "", "--dig", "", ...CLEAR_INNER_MESSAGE, "--dig--"];
     const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(digestOnly) });
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.notEqual(result.encryptedContentWithheld, true);
     assert.doesNotMatch(result.body, /embedded text|Subject/);
   });
@@ -1920,7 +1428,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       "--mix", ...plainPart, "--mix", "Content-Type: message/rfc822", "", ...CLEAR_INNER_MESSAGE, "--mix--",
     ];
     const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(part) });
-    assert.deepEqual((await api.getMessage("message-1", "folder", false, "text")).attachments.length, 0);
+    assert.deepEqual((await api.getMessage("message-1", "folder", "text")).attachments.length, 0);
   });
 
   // libmime chooses a class from the file name for untyped or generic parts
@@ -1999,15 +1507,13 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       const raw = signedRaw(mixedWith(leaf));
       const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw });
       assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "unknown");
-      for (const [saveAttachments, rawSource] of [[false, false], [true, false], [false, true]]) {
-        const result = await api.getMessage("message-1", "folder", saveAttachments, "text", rawSource, true);
+      for (const rawSource of [false, true]) {
+        const result = await api.getMessage("message-1", "folder", "text", rawSource, true);
         assert.equal(result.encryptedContentWithheld, true);
         assert.equal(result.rawSource, undefined);
         assert.equal(result.attachments.length, 0);
         assert.doesNotMatch(JSON.stringify(result), /signed text|MIIB|protected subject/);
       }
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-      assert.equal(calls.sends.length, 0);
       assertNoDecryption(calls);
     });
   }
@@ -2027,10 +1533,9 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     const raw = signedRaw(part);
     const { api } = loadMessageTools({ mime: signedContainer([]), raw });
     assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "clear");
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.body, SIGNED_TEXT);
     assert.deepEqual(Array.from(result.attachments, attachment => attachment.name), ["résumé.pdf", "été.pdf"]);
-    assert.equal((await reply(api)).success, true);
   });
 
   // Strict well-formedness gate on the signed raw path: any construct a MIME
@@ -2089,15 +1594,13 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw });
       assert.equal(api.isStrictlyWellFormedRawMime(raw), false);
       assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "unknown");
-      for (const [saveAttachments, rawSource] of [[false, false], [true, false], [false, true]]) {
-        const result = await api.getMessage("message-1", "folder", saveAttachments, "text", rawSource, true);
+      for (const rawSource of [false, true]) {
+        const result = await api.getMessage("message-1", "folder", "text", rawSource, true);
         assert.equal(result.encryptedContentWithheld, true);
         assert.equal(result.rawSource, undefined);
         assert.equal(result.attachments.length, 0);
         assert.doesNotMatch(JSON.stringify(result), /signed text|visible|MIIB|protected subject/);
       }
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-      assert.equal(calls.sends.length, 0);
       assertNoDecryption(calls);
     });
   }
@@ -2220,13 +1723,11 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       });
       assert.equal(api.isStrictlyWellFormedRawMime(raw), true);
       assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "clear");
-      const result = await api.getMessage("message-1", "folder", false, "text");
+      const result = await api.getMessage("message-1", "folder", "text");
       assert.notEqual(result.encryptedContentWithheld, true);
       assert.match(result.body, /signed text/);
       assert.deepEqual(Array.from(result.attachments, attachment => attachment.name), attachments);
-      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
-      assert.equal((await reply(api)).success, true);
-      assert.match(calls.sends[0].body, /signed text/);
+      assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
       assertNoDecryption(calls);
     });
   }
@@ -2244,7 +1745,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       assert.equal(api.isStrictlyWellFormedRawMime(raw), true);
       assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), state);
       for (const rawSource of [false, true]) {
-        const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+        const result = await api.getMessage("message-1", "folder", "text", rawSource);
         assert.equal(result.encryptedContentWithheld, true);
         assert.equal(result.rawSource, undefined);
       }
@@ -2313,15 +1814,13 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw });
       assert.equal(api.isStrictlyWellFormedRawMime(raw), false);
       assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "unknown");
-      for (const [saveAttachments, rawSource] of [[false, false], [true, false], [false, true]]) {
-        const result = await api.getMessage("message-1", "folder", saveAttachments, "text", rawSource, true);
+      for (const rawSource of [false, true]) {
+        const result = await api.getMessage("message-1", "folder", "text", rawSource, true);
         assert.equal(result.encryptedContentWithheld, true);
         assert.equal(result.rawSource, undefined);
         assert.equal(result.attachments.length, 0);
         assert.doesNotMatch(JSON.stringify(result), /signed|visible|MIIB|protected subject/);
       }
-      for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-      assert.equal(calls.sends.length, 0);
       assertNoDecryption(calls);
     });
   }
@@ -2335,10 +1834,10 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       });
       assert.match(raw, /This is an OpenPGP\/MIME signed message/);
       assert.equal(api.isStrictlyWellFormedRawMime(raw), true);
-      const result = await api.getMessage("message-1", "folder", false, "text");
+      const result = await api.getMessage("message-1", "folder", "text");
       assert.notEqual(result.encryptedContentWithheld, true);
       assert.match(result.body, /signed text/);
-      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
+      assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
     });
   }
 
@@ -2351,9 +1850,9 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       const raw = [`Content-Type: ${header}`, "", `--${boundary}`, ...plainPart, `--${boundary}`, ...signatureLeaf(PGP_SIGNATURE), `--${boundary}--`, ""].join("\r\n");
       const { api } = loadMessageTools({ mime: signedContainer([], { headerValue: header }), raw });
       assert.equal(api.isStrictlyWellFormedRawMime(raw), true);
-      const result = await api.getMessage("message-1", "folder", false, "text");
+      const result = await api.getMessage("message-1", "folder", "text");
       assert.equal(result.body, SIGNED_TEXT);
-      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
+      assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
     });
   }
 
@@ -2362,7 +1861,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     const raw = [apple.lines[0], ...apple.lines.slice(1, 4), "X-Spam_score: -0.1", "X-Spam_bar: /", ...apple.lines.slice(4)].join("\r\n");
     const { api } = loadMessageTools({ mime: signedContainer([], { headerValue: apple.header }), raw });
     assert.equal(api.isStrictlyWellFormedRawMime(raw), true);
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.notEqual(result.encryptedContentWithheld, true);
     assert.match(result.body, /signed text/);
   });
@@ -2382,15 +1881,13 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
 
   it("withholds the untyped-inner input in the comm-central shape on every output", async () => {
     const { api, calls } = loadMessageTools({ mime: commCentralTree(), raw: signedRaw(mixedWith(UNTYPED_INNER_LEAF)) });
-    for (const [saveAttachments, rawSource] of [[false, false], [true, false], [false, true]]) {
-      const result = await api.getMessage("message-1", "folder", saveAttachments, "text", rawSource, true);
+    for (const rawSource of [false, true]) {
+      const result = await api.getMessage("message-1", "folder", "text", rawSource, true);
       assert.equal(result.encryptedContentWithheld, true);
       assert.equal(result.rawSource, undefined);
       assert.equal(result.attachments.length, 0);
       assert.doesNotMatch(JSON.stringify(result), /signed text|MIAGCS|protected subject/);
     }
-    for (const result of [await reply(api), await forward(api)]) assertOriginalRefused(calls, result);
-    assert.equal(calls.sends.length, 0);
     assertNoDecryption(calls);
   });
 
@@ -2398,7 +1895,7 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     // No Gloda headers: only the stored message says it is multipart/signed.
     const { api } = loadMessageTools({ mime: { contentType: "message/rfc822", parts: [] }, raw: signedRaw(mixedWith(UNTYPED_INNER_LEAF)) });
     for (const rawSource of [false, true]) {
-      const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+      const result = await api.getMessage("message-1", "folder", "text", rawSource);
       assert.equal(result.encryptedContentWithheld, true);
       assert.equal(result.rawSource, undefined);
     }
@@ -2410,17 +1907,16 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     const { api, calls } = loadHtmlFixture("<p>signed text</p>\r\n", () => documentTree([elementNode("p", [textNode(SIGNED_TEXT)])]), {
       mime: signedContainer([{ contentType: "text/plain", body: SIGNED_TEXT }], { isEncrypted: false, headerValue: thunderbird.header }), raw,
     });
-    assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
-    assert.equal((await api.getMessage("message-1", "folder", false, "text")).body, SIGNED_TEXT);
-    assert.equal((await reply(api)).success, true);
+    assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
+    assert.equal((await api.getMessage("message-1", "folder", "text")).body, SIGNED_TEXT);
     assertNoDecryption(calls);
   });
 
   it("withholds ambiguous untyped-inner input in unsigned mail before parsing", async () => {
     const raw = [...mixedWith(UNTYPED_INNER_LEAF), ""].join("\r\n");
     const { api, calls } = loadMessageTools({ mime: { contentType: "message/rfc822", parts: [] }, raw });
-    assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).encryptedContentWithheld, true);
-    assert.equal((await api.getMessage("message-1", "folder", false, "text")).encryptedContentWithheld, true);
+    assert.equal((await api.getMessage("message-1", "folder", "text", true)).encryptedContentWithheld, true);
+    assert.equal((await api.getMessage("message-1", "folder", "text")).encryptedContentWithheld, true);
     assert.equal(calls.streams, 2);
     assert.equal(calls.options.length, 0);
   });
@@ -2437,8 +1933,8 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       const { api } = loadMessageTools({ raw, mime: { parts: [] } });
       assert.equal(api.classifyRawMessageEncryption(raw), "clear", name);
       assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "unknown", name);
-      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).encryptedContentWithheld, true, name);
-      assert.equal((await api.getMessage("message-1", "folder", false, "text")).encryptedContentWithheld, true, name);
+      assert.equal((await api.getMessage("message-1", "folder", "text", true)).encryptedContentWithheld, true, name);
+      assert.equal((await api.getMessage("message-1", "folder", "text")).encryptedContentWithheld, true, name);
     }
   });
 
@@ -2450,11 +1946,10 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     const raw = signedRaw(mixedWith(leaf));
     const { api } = loadMessageTools({ mime: signedContainer([]), raw });
     assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), "clear");
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.body, SIGNED_TEXT);
     assert.deepEqual(Array.from(result.attachments, attachment => attachment.name), ["earlier.eml"]);
-    assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
-    assert.equal((await reply(api)).success, true);
+    assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
   });
 
   it("keeps untyped embedded bodies readable when encoded files have ordinary names", async () => {
@@ -2463,71 +1958,37 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
       "Subject: inner", "", "begin 644 photo.jpg", "M04)#", "end",
     ];
     const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(mixedWith(leaf)) });
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.body, SIGNED_TEXT);
     assert.deepEqual(Array.from(result.attachments, attachment => attachment.name), ["earlier.eml"]);
   });
 
   for (const header of ["Content-Name", "X-Sun-Data-Name"]) {
-    it(`refuses a direct forward that would drop a part named only by ${header}`, async () => {
+    it(`lists a part named only by ${header}`, async () => {
       const leaf = ["Content-Type: application/pdf", `${header}: report.pdf`, "Content-Transfer-Encoding: base64", "", "JVBERi0="];
-      const { api, calls } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(mixedWith(leaf)) });
-      assert.deepEqual(Array.from((await api.getMessage("message-1", "folder", false, "text")).attachments, attachment => attachment.name), ["report.pdf"]);
-      assert.match((await forward(api)).error, /cannot include its attachments/);
-      assert.equal(calls.sends.length, 0);
+      const { api } = loadMessageTools({ mime: signedContainer([]), raw: signedRaw(mixedWith(leaf)) });
+      assert.deepEqual(Array.from((await api.getMessage("message-1", "folder", "text")).attachments, attachment => attachment.name), ["report.pdf"]);
     });
   }
 
   it("never requests decryption from Gloda while the preference is off", async () => {
     const { api, calls } = loadMessageTools();
     await api.getMessage("message-1", "folder");
-    await reply(api);
-    await forward(api);
-    assert.equal(calls.options.length, 3);
+    assert.equal(calls.options.length, 1);
     assertNoDecryption(calls);
   });
 });
 
-describe("Attachment and forward handling of external attachment links", () => {
-  function fileStub(filePath, created) {
-    return {
-      path: filePath,
-      append(name) { this.path += `/${name}`; },
-      clone() { return fileStub(this.path, created); },
-      create() {},
-      createUnique() { created.push(this.path); },
-      remove() {},
-      exists: () => true, isDirectory: () => true,
-    };
-  }
-
-  function loadSaver(attachments, extraMime = {}) {
-    const mime = { contentType: "text/plain", body: "visible", allUserAttachments: attachments, ...extraMime };
-    const { api, calls } = loadMessageTools({ mime });
-    const created = [];
+describe("External attachment links in message reads", () => {
+  function loadWithChannels(mime) {
+    const { api } = loadMessageTools({ mime });
     const channels = [];
-    api.Services.dirsvc = { get: () => fileStub("/tmp", created) };
-    api.Ci.nsIFile = { DIRECTORY_TYPE: 1, NORMAL_FILE_TYPE: 0 };
-    api.NetUtil = {
-      newChannel: options => { channels.push(options); return {}; },
-      asyncFetch(_channel, callback) { callback({ data: "report pdf" }, 0); },
-      asyncCopy(inputStream, outputStream, callback) {
-        outputStream.file.fileSize = inputStream.data.length;
-        callback(0);
-      },
-    };
-    api.Cc["@mozilla.org/network/file-output-stream;1"] = { createInstance: () => ({ init(file) { this.file = file; } }) };
-    return { api, calls, created, channels };
+    api.NetUtil = { newChannel: options => { channels.push(options); return {}; } };
+    return { api, channels };
   }
 
   const attachment = (url, extra = {}) => ({ name: "report.pdf", contentType: "application/pdf", size: 10, url, ...extra });
   const EXTERNAL = /^External attachment link refused/;
-  const MAIL_STORE_URLS = [
-    "x-moz-ews://user@exchange.example.test/inbox/AAMk?part=1.2",
-    "x-moz-graph://user@graph.example.test/inbox/AAMk?part=1.2",
-    "imap://user@mail.example.test/fetch%3EUID%3E/INBOX%3E42?part=1.2",
-    "mailbox-message://nobody@Local%20Folders/Inbox?number=1&part=1.2",
-  ];
   const REFUSED_ATTACHMENT_URLS = [
     "file:///etc/passwd", "http://127.0.0.1:8080/admin", "https://example.test/report.pdf",
     "ftp://example.test/report.pdf", "data:text/plain,secret", "blob:https://example.test/uuid",
@@ -2536,62 +1997,12 @@ describe("Attachment and forward handling of external attachment links", () => {
     "view-source:https://example.test/report.pdf", "FILE:///etc/passwd", "  file:///etc/passwd",
   ];
 
-  for (const url of [
-    "file:///etc/passwd", "file:///C:/Users/alice/.ssh/id_rsa", "http://127.0.0.1:8080/admin", "https://example.test/report.pdf",
-  ]) {
-    it(`refuses the external attachment ${url} on save without a file or channel`, async () => {
-      const { api, created, channels } = loadSaver([attachment(url, { isExternal: true })]);
-      const result = await api.getMessage("message-1", "folder", true, "text");
-      assert.match(result.attachments[0].error, EXTERNAL);
-      assert.equal(result.attachments[0].filePath, undefined);
-      assert.equal(JSON.stringify(result).includes("alice"), false);
-      assert.equal(JSON.stringify(result).includes(url), false);
-      assert.deepEqual(created, []);
-      assert.deepEqual(channels, []);
+  it("lists an external attachment and fetches nothing", async () => {
+    const { api, channels } = loadWithChannels({
+      contentType: "text/plain", body: "visible",
+      allUserAttachments: [attachment("file:///etc/passwd", { isExternal: true })],
     });
-  }
-
-  it("refuses only the external attachment and still saves the mail-store one", async () => {
-    const { api, created, channels } = loadSaver([
-      attachment("file:///etc/passwd", { name: "evil.txt", isExternal: true }),
-      attachment(MAIL_STORE_URLS[0], { name: "good.pdf" }),
-    ]);
-    const result = await api.getMessage("message-1", "folder", true, "text");
-    assert.match(result.attachments[0].error, EXTERNAL);
-    assert.equal(result.attachments[0].filePath, undefined);
-    assert.equal(result.attachments[1].error, undefined);
-    assert.equal(result.attachments[1].filePath, created[0]);
-    assert.deepEqual(channels.map(options => options.uri), [MAIL_STORE_URLS[0]]);
-    assert.equal(created.length, 1);
-    assert.match(created[0], /good\.pdf$/);
-  });
-
-  for (const url of MAIL_STORE_URLS) {
-    it(`opens a system-principal channel for the non-external attachment ${url}`, async () => {
-      const { api, created, channels } = loadSaver([attachment(url)]);
-      const result = await api.getMessage("message-1", "folder", true, "text");
-      assert.equal(result.attachments[0].error, undefined);
-      assert.equal(result.attachments[0].filePath, created[0]);
-      assert.equal(channels.length, 1);
-      assert.equal(channels[0].uri, url);
-      assert.equal(channels[0].loadUsingSystemPrincipal, true);
-      assert.equal(created.length, 1);
-    });
-  }
-
-  for (const url of REFUSED_ATTACHMENT_URLS) {
-    it(`still refuses ${JSON.stringify(url)} by scheme when the attachment is not flagged external`, async () => {
-      const { api, created, channels } = loadSaver([attachment(url)]);
-      const result = await api.getMessage("message-1", "folder", true, "text");
-      assert.match(result.attachments[0].error, /^Refusing to fetch a [a-z-]+: URL/);
-      assert.deepEqual(created, []);
-      assert.deepEqual(channels, []);
-    });
-  }
-
-  it("lists an external attachment when saving is not requested and fetches nothing", async () => {
-    const { api, channels } = loadSaver([attachment("file:///etc/passwd", { isExternal: true })]);
-    const result = await api.getMessage("message-1", "folder", false, "text");
+    const result = await api.getMessage("message-1", "folder", "text");
     assert.equal(result.attachments[0].name, "report.pdf");
     assert.equal(result.attachments[0].error, undefined);
     assert.deepEqual(channels, []);
@@ -2615,8 +2026,8 @@ describe("Attachment and forward handling of external attachment links", () => {
       ...REFUSED_ATTACHMENT_URLS.map(url => [JSON.stringify(url), url, {}, /^Refusing to fetch/]),
     ]) {
       it(`does not fetch the fallback URL of ${label}`, async () => {
-        const { api, channels } = loadSaver([], inlineMime(url, extra));
-        const result = await api.getMessage("message-1", "folder", false, "text", false, true);
+        const { api, channels } = loadWithChannels(inlineMime(url, extra));
+        const result = await api.getMessage("message-1", "folder", "text", false, true);
         const image = result.attachments.find(info => info.isInline);
         assert.ok(image, "the inline image is listed");
         assert.equal(image.mcpImage.status, "skipped");
@@ -2625,44 +2036,6 @@ describe("Attachment and forward handling of external attachment links", () => {
         assert.deepEqual(channels, []);
       });
     }
-  });
-
-  describe("direct forward", () => {
-    const forward = api => api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true);
-
-    it("refuses the whole send when any original attachment is external", async () => {
-      const { api, calls } = loadSaver([
-        attachment(MAIL_STORE_URLS[0], { name: "good.pdf" }),
-        attachment("file:///home/alice/.ssh/id_rsa", { name: "id_rsa", isExternal: true }),
-      ]);
-      const result = await forward(api);
-      assert.match(result.error, /external attachment link/);
-      assert.match(result.error, /skipReview: false/);
-      assert.equal(JSON.stringify(result).includes("alice"), false);
-      assert.deepEqual(calls.sends, []);
-    });
-
-    for (const url of REFUSED_ATTACHMENT_URLS) {
-      it(`refuses ${JSON.stringify(url)} when the original attachment is not flagged external`, async () => {
-        const { api, calls } = loadSaver([
-          attachment(MAIL_STORE_URLS[0], { name: "good.pdf" }),
-          attachment(url),
-        ]);
-        const result = await forward(api);
-        assert.match(result.error, /Refusing to fetch/);
-        assert.match(result.error, /skipReview: false/);
-        assert.equal(result.error.includes(url.trim()), false);
-        assert.deepEqual(calls.sends, []);
-      });
-    }
-
-    it("sends ordinary attachments, including Exchange URLs, unchanged", async () => {
-      const { api, calls } = loadSaver(MAIL_STORE_URLS.map((url, i) => attachment(url, { name: `file${i}.pdf` })));
-      const result = await forward(api);
-      assert.equal(result.success, true);
-      assert.deepEqual(Array.from(calls.sends[0].attachments.slice(0, MAIL_STORE_URLS.length), desc => desc.url), MAIL_STORE_URLS);
-      assert.equal(calls.sends[0].attachments.length, MAIL_STORE_URLS.length + 2);
-    });
   });
 });
 
@@ -2680,13 +2053,13 @@ describe("getMessage with RFC 2047 attachment names and encrypted-message access
       };
       const { api, calls } = loadMessageTools({ raw, mime });
       assert.equal(api.classifyRawMessageEncryption(raw, 0, { signedRaw: true }), fallback ? "unknown" : "clear");
-      const result = await api.getMessage("message-1", "folder", false, "text");
+      const result = await api.getMessage("message-1", "folder", "text");
       assert.equal(result.error, undefined);
       assert.equal(result.encryptedContentWithheld, undefined);
       assert.equal(result.body, JAPANESE_PDF_BODY);
       assert.equal(result.attachments[0].name, JAPANESE_PDF_NAME);
       assert.equal(calls.options[0].examineEncryptedParts, false);
-      assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, raw);
+      assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, raw);
       assert.equal(calls.imports, 1, "raw source does not invoke Gloda");
     });
 
@@ -2700,7 +2073,7 @@ describe("getMessage with RFC 2047 attachment names and encrypted-message access
         const raw = japanesePdfMessage({ fallback, ...options });
         const { api, calls } = loadMessageTools({ raw });
         for (const rawSource of [false, true]) {
-          const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+          const result = await api.getMessage("message-1", "folder", "text", rawSource);
           assert.equal(result.encryptedContentWithheld, true);
           assert.equal(result.rawSource, undefined);
           assert.equal(result.attachments.length, 0);
@@ -2718,7 +2091,7 @@ describe("getMessage rawSource reads the complete message", () => {
 
   it("streams an IMAP message that is not fully offline from the server, not its partial local copy", async () => {
     const { api, calls } = loadMessageTools({ raw: PREFIX, imap: { offline: false, serverRaw: FULL } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, FULL);
     assert.equal(calls.serverStreams, 1);
     assert.equal(calls.streams, 0, "the local store is not read for an incomplete copy");
@@ -2726,7 +2099,7 @@ describe("getMessage rawSource reads the complete message", () => {
 
   it("reads the local copy of an IMAP message flagged Offline", async () => {
     const { api, calls } = loadMessageTools({ raw: FULL, imap: { offline: true, serverRaw: "unused" } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, FULL);
     assert.equal(calls.serverStreams, 0);
     assert.equal(calls.streams, 1);
@@ -2734,7 +2107,7 @@ describe("getMessage rawSource reads the complete message", () => {
 
   it("reports a failed server fetch as an error, never as a partial source", async () => {
     const { api } = loadMessageTools({ raw: PREFIX, imap: { offline: false, serverRaw: FULL.slice(0, 30), status: 0x80004005 } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, undefined);
     assert.equal(result.error, "Message body is not available offline and could not be downloaded from the server");
   });
@@ -2750,7 +2123,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
 
   it("streams an Owl message without an offline copy from its message service", async () => {
     const { api, calls } = loadMessageTools({ streamError: new Error("not available offline"), remote: { type: "owl", offline: false, serverRaw: FULL } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, FULL);
     assert.equal(calls.serverStreams, 1);
     assert.equal(calls.streams, 0, "no local read without an offline copy");
@@ -2758,7 +2131,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
 
   it("reads the offline copy of an Owl message without touching the server", async () => {
     const { api, calls } = loadMessageTools({ raw: FULL, remote: { type: "owl", offline: true, serverRaw: "unused" } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, FULL);
     assert.equal(calls.serverStreams, 0);
     assert.equal(calls.streams, 1);
@@ -2766,7 +2139,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
 
   it("opens the stored copy through getLocalMsgStream when Thunderbird offers it", async () => {
     const { api, calls } = loadMessageTools({ raw: FULL, localStream: true, remote: { type: "owl", offline: true, serverRaw: "unused" } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, FULL);
     assert.equal(calls.localStreams, 1);
     assert.equal(calls.genericStreams, 0, "the unbounded folder stream is not opened");
@@ -2780,7 +2153,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
       [{ result: NS_ERROR_NOT_IMPLEMENTED }, remote],
     ]) {
       const { api, calls } = loadMessageTools({ raw: FULL, localStream: true, localStreamError, remote: store });
-      const result = await api.getMessage("message-1", "folder", false, "text", true);
+      const result = await api.getMessage("message-1", "folder", "text", true);
       assert.equal(result.rawSource, FULL);
       assert.equal(calls.localStreams, 1);
       assert.equal(calls.genericStreams, 1);
@@ -2790,7 +2163,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
 
   it("falls back to getMsgInputStream on builds without getLocalMsgStream", async () => {
     const { api, calls } = loadMessageTools({ raw: FULL });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, FULL);
     assert.equal(calls.genericStreams, 1);
     assert.equal(calls.localStreams, 0);
@@ -2799,7 +2172,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
   it("uses the server after a bounded Owl store failure without opening the legacy stream", async () => {
     const localStreamError = new Error("local store I/O error");
     const { api, calls } = loadMessageTools({ localStream: true, localStreamError, remote: { type: "owl", offline: true, serverRaw: FULL } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, FULL);
     assert.equal(calls.localStreams, 1);
     assert.equal(calls.genericStreams, 0);
@@ -2810,10 +2183,10 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
     it(`drops the stored envelope line ${JSON.stringify(envelope)} from the local copy only`, async () => {
       const raw = envelope + FULL;
       const local = await loadMessageTools({ raw, remote: { type: "owl", offline: true, serverRaw: "unused" } })
-        .api.getMessage("message-1", "folder", false, "text", true);
+        .api.getMessage("message-1", "folder", "text", true);
       assert.equal(local.rawSource, FULL);
       const streamed = await loadMessageTools({ allowed: true, remote: { type: "owl", offline: false, serverRaw: raw } })
-        .api.getMessage("message-1", "folder", false, "text", true);
+        .api.getMessage("message-1", "folder", "text", true);
       assert.equal(streamed.rawSource, raw);
     });
   }
@@ -2822,20 +2195,20 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
     const short = ENVELOPES[0] + FULL.slice(0, -1);
     assert.ok(short.endsWith("\r"));
     const local = await loadMessageTools({ raw: short, remote: { type: "owl", offline: true, serverRaw: "unused" } })
-      .api.getMessage("message-1", "folder", false, "text", true);
+      .api.getMessage("message-1", "folder", "text", true);
     assert.equal(local.rawSource, FULL);
     const serverRaw = FULL.slice(0, -1);
     const { api } = loadMessageTools({ allowed: true, remote: { type: "owl", offline: false, serverRaw } });
-    assert.equal((await api.getMessage("message-1", "folder", false, "text", true)).rawSource, serverRaw);
+    assert.equal((await api.getMessage("message-1", "folder", "text", true)).rawSource, serverRaw);
     // Only a final bare CR is completed; one inside the message stays a hazard.
     const inner = await loadMessageTools({ raw: "Content-Type: text/plain\r\n\rvisible", remote: { type: "owl", offline: true, serverRaw: "unused" } })
-      .api.getMessage("message-1", "folder", false, "text", false);
+      .api.getMessage("message-1", "folder", "text", false);
     assert.equal(inner.encryptedContentWithheld, true);
   });
 
   it("reads a cached message behind an envelope line without the encrypted-message opt-in", async () => {
     const { api } = loadMessageTools({ raw: ENVELOPES[0] + "X-Mozilla-Status: 0001\r\nContent-Type: text/plain\r\n\r\nvisible" });
-    const result = await api.getMessage("message-1", "folder", false, "text", false);
+    const result = await api.getMessage("message-1", "folder", "text", false);
     assert.equal(result.encryptedContentWithheld, undefined);
     assert.equal(result.body, "visible");
   });
@@ -2843,7 +2216,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
   it("keeps an envelope-looking header-less line inside the body", async () => {
     const raw = "Content-Type: text/plain\r\n\r\n>From - Sat Oct 24 2026 04:51:38\r\nquoted";
     const { api } = loadMessageTools({ raw, remote: { type: "owl", offline: true, serverRaw: "unused" } });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, raw);
   });
 
@@ -2852,7 +2225,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
     const raw = envelope + "X-Mozilla-Status: 0001\r\n" + envelope + FULL;
     for (const rawSource of [false, true]) {
       const { api, calls } = loadMessageTools({ raw });
-      const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+      const result = await api.getMessage("message-1", "folder", "text", rawSource);
       assert.equal(result.encryptedContentWithheld, true);
       assert.equal(result.rawSource, undefined);
       assert.equal(calls.imports, 0);
@@ -2862,7 +2235,7 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
   it("does not download for a local store, or for an empty server type", async () => {
     for (const type of ["none", "pop3", ""]) {
       const { api, calls } = loadMessageTools({ streamError: new Error("missing"), remote: { type, offline: false, serverRaw: FULL } });
-      const result = await api.getMessage("message-1", "folder", false, "text", true);
+      const result = await api.getMessage("message-1", "folder", "text", true);
       assert.equal(result.error, "Failed to read raw source", type);
       assert.equal(calls.serverStreams, 0, type);
     }
@@ -2871,25 +2244,18 @@ describe("getMessage reads add-on provider (Owl) messages like IMAP", () => {
 
 // Thunderbird's native Microsoft Graph accounts (server type "graph", folder
 // URIs graph://...) do not download bodies until a message is displayed, and
-// clear the Offline flag until then (issues #265, #275). Reads and automatic
-// reply drafts must stream such messages through the folder's message service,
+// clear the Offline flag until then (issues #265, #275). Reads
+// must stream such messages through the folder's message service,
 // and a body that cannot be fetched must not be reported as protected content.
 describe("undownloaded Microsoft Graph messages", () => {
   const CLEAR = "Message-ID: <graph-1@example.test>\r\nSubject: hello\r\nContent-Type: text/plain\r\n\r\nvisible graph body\r\n";
-  const PGP = "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n" +
-    "--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\n" +
-    "Content-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nciphertext\r\n-----END PGP MESSAGE-----\r\n--b--\r\n";
   const UNAVAILABLE = "Message body is not available offline and could not be downloaded from the server";
   const graph = (extra = {}) => ({ type: "graph", offline: false, serverRaw: CLEAR, ...extra });
-  const draft = api => api.replyToMessage("message-1", "folder", "intro", false, false,
-    undefined, undefined, undefined, undefined, undefined, false, true);
-  const direct = api => api.replyToMessage("message-1", "folder", "intro", false, false,
-    undefined, undefined, undefined, undefined, undefined, true, false);
 
   for (const type of ["graph", "ews"]) {
     it(`getMessage streams an uncached ${type} body without a local read`, async () => {
       const { api, calls } = loadMessageTools({ remote: graph({ type }) });
-      const result = await api.getMessage("message-1", "folder", false, "text", false);
+      const result = await api.getMessage("message-1", "folder", "text", false);
       assert.equal(result.error, undefined);
       assert.equal(result.body, "visible");
       assert.equal(calls.serverStreams, 1);
@@ -2899,14 +2265,14 @@ describe("undownloaded Microsoft Graph messages", () => {
 
   it("getMessage rawSource returns the downloaded source", async () => {
     const { api, calls } = loadMessageTools({ remote: graph() });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, CLEAR);
     assert.equal(calls.serverStreams, 1);
   });
 
   it("an already downloaded Graph message is read locally, as before", async () => {
     const { api, calls } = loadMessageTools({ raw: CLEAR, remote: graph({ offline: true, serverRaw: "unused" }) });
-    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    const result = await api.getMessage("message-1", "folder", "text", true);
     assert.equal(result.rawSource, CLEAR);
     assert.equal(calls.serverStreams, 0);
     assert.equal(calls.streams, 1);
@@ -2920,7 +2286,7 @@ describe("undownloaded Microsoft Graph messages", () => {
     it(`getMessage reports ${label} as an unavailable body`, async () => {
       for (const rawSource of [false, true]) {
         const { api, calls } = loadMessageTools({ remote: graph(extra) });
-        const result = await api.getMessage("message-1", "folder", false, "text", rawSource);
+        const result = await api.getMessage("message-1", "folder", "text", rawSource);
         assert.equal(result.error, UNAVAILABLE);
         assert.equal(result.rawSource, undefined);
         assert.equal(result.encryptedContentWithheld, undefined);
@@ -2928,52 +2294,11 @@ describe("undownloaded Microsoft Graph messages", () => {
         assert.doesNotMatch(JSON.stringify(result), /visible|0x/);
       }
     });
-
-    it(`saveAsDraft reports ${label} without calling it protected content`, async () => {
-      const { api, calls } = loadMessageTools({ remote: graph(extra) });
-      const result = await draft(api);
-      assert.match(result.error, /^Automatic drafting needs the complete original message\. Message body is not available offline/);
-      assert.doesNotMatch(result.error, /encrypted|protected|unknown MIME/);
-      assert.equal(result.success, undefined);
-      assert.equal(calls.reviews, 0);
-      assert.equal(calls.sends.length, 0);
-      assert.equal(calls.options.length, 0);
-    });
-
-    it(`direct reply still refuses after ${label}, with the same clear reason`, async () => {
-      const { api, calls } = loadMessageTools({ remote: graph(extra) });
-      const result = await direct(api);
-      assert.match(result.error, /^Direct reply\/forward needs the complete original message\. Message body is not available offline/);
-      assert.match(result.error, /skipReview: false/);
-      assert.equal(result.success, undefined);
-      assert.equal(calls.sends.length, 0);
-      assert.deepEqual(calls.created, { params: 0, fields: 0, compose: 0, sender: 0 });
-    });
   }
-
-  it("saveAsDraft drafts a reply to a clear message streamed from the server", async () => {
-    const { api, calls } = loadMessageTools({ remote: graph() });
-    const result = await draft(api);
-    assert.equal(result.error, undefined);
-    assert.equal(calls.serverStreams, 1);
-    assert.equal(calls.reviews, 1);
-    assert.equal(calls.sends.length, 0, "a draft is never sent");
-    assert.equal(calls.options[0].examineEncryptedParts, false);
-  });
-
-  it("saveAsDraft still blocks an encrypted message streamed from the server", async () => {
-    const { api, calls } = loadMessageTools({ remote: graph({ serverRaw: PGP }) });
-    const result = await draft(api);
-    assert.match(result.error, /Automatic drafting of encrypted messages is blocked/);
-    assert.equal(calls.serverStreams, 1);
-    assert.equal(calls.reviews, 0);
-    assert.equal(calls.sends.length, 0);
-    assert.equal(calls.options.length, 0, "Gloda never sees content that failed the raw gate");
-  });
 
   it("a local folder whose store cannot be read keeps the generic error and never downloads", async () => {
     const { api, calls } = loadMessageTools({ streamError: new Error("missing"), remote: { type: "none", offline: false, serverRaw: CLEAR } });
-    const result = await api.getMessage("message-1", "folder", false, "text", false);
+    const result = await api.getMessage("message-1", "folder", "text", false);
     assert.equal(result.error, "Failed to get message");
     assert.equal(calls.serverStreams, 0);
   });

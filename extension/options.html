@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Thunderbird MCP Settings</title>
+  <title>Thunderbird MCP Slim Settings</title>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -81,29 +81,6 @@
     }
     .warning-note {
       color: #9f1b00;
-    }
-    .token-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin-top: 12px;
-      flex-wrap: wrap;
-    }
-    .token-row label {
-      color: #5b5b66;
-      min-width: 130px;
-    }
-    .token-row input[type="text"] {
-      flex: 1 1 360px;
-      min-width: 0;
-      font-family: monospace;
-      font-size: 13px;
-      padding: 6px 8px;
-      border: 1px solid #cfcfd8;
-      border-radius: 4px;
-    }
-    .token-row input[readonly] {
-      background: #f9f9fa;
     }
     .tool-group-header {
       font-size: 13px;
@@ -189,7 +166,7 @@
 <body>
 
 <div class="section">
-  <h2>Server Status</h2>
+  <h2>Thunderbird MCP Slim · Server Status</h2>
   <div class="status-row">
     <span id="statusDot" class="status-dot stopped"></span>
     <span id="statusText" role="status">Checking...</span>
@@ -208,37 +185,21 @@
     <span class="info-label">Build:</span>
     <span id="buildInfo" class="info-value">--</span>
   </div>
-  <ul class="account-list">
-    <li>
-      <label>
-        <input type="checkbox" id="listenAll">
-        <span>Listen on all interfaces</span>
-      </label>
-    </li>
-  </ul>
-  <p class="mode-note" id="listenAllWarning" style="display:none; color: #d70022;">
-    Warning: this binds the MCP server to all IPv4 interfaces (0.0.0.0) over plain HTTP.
-    The authentication token and mail content travel in clear text on the LAN and can be read by
-    anyone able to observe the traffic. Enable only on trusted networks.
-  </p>
-  <div class="save-row">
-    <button id="saveListenAllBtn" disabled>Save</button>
-    <span id="saveListenAllStatus" class="save-status"></span>
-  </div>
+  <p class="mode-note">Only clients on this computer can connect. Keep the connection file private.</p>
 </div>
 
 <div class="section">
   <h2>Account Access</h2>
   <p class="mode-note">
-    Select which accounts the MCP server can access. Saving a changed selection with all accounts
-    checked allows current and future accounts. Select at least one account before saving.
+    No mail accounts are shared by default. Check the accounts you want to share, then save.
+    New accounts stay private. Uncheck every account and save to block all mail access.
   </p>
   <ul id="accountList" class="account-list">
     <li>Loading...</li>
   </ul>
   <div class="save-row">
     <button id="saveBtn" disabled>Save</button>
-    <span id="saveStatus" class="save-status"></span>
+    <span id="saveStatus" class="save-status" role="status"></span>
   </div>
 </div>
 
@@ -248,8 +209,7 @@
     Encrypted message bodies, attachments, and inline images are withheld from MCP clients by default.
     Opaque-signed S/MIME messages are also withheld while encrypted message access is off.
     Thunderbird may still decrypt S/MIME messages locally. Enabling encrypted message access exposes
-    decrypted content to MCP clients and their AI providers, and allows direct replies and forwards
-    when <code>skipReview</code> is permitted.
+    decrypted content from selected accounts to MCP clients and their AI providers.
     While it is off, search and recent-message tools show the outer subject without a preview for
     messages Thunderbird has recorded as OpenPGP-encrypted, searches do not match them, and
     displayMessage refuses encrypted messages. Thunderbird provides no reliable encryption marker for
@@ -263,12 +223,10 @@
       </label>
     </li>
   </ul>
-  <p class="mode-note">
-    When mail account access is restricted, calendars and address books are blocked unless you
-    allow them below. These permissions allow access to all calendars or all address books.
-    Without mail account restrictions, these two permissions are not required.
-    Tool Access and other safety settings still apply: contact changes always require
-    Allow contact writes below. These settings can only be changed here.
+  <p class="mode-note warning-note">
+    Calendar and address book access are separate, global permissions. Each is off by default,
+    even if you select every mail account. Enabling either shares all calendars or all address books
+    in this profile, even if you select no mail accounts. Uncheck the permission here to revoke it.
   </p>
   <ul class="account-list">
     <li>
@@ -286,7 +244,7 @@
   </ul>
   <div class="save-row">
     <button id="savePrivacyBtn" disabled>Save</button>
-    <span id="savePrivacyStatus" class="save-status"></span>
+    <span id="savePrivacyStatus" class="save-status" role="status"></span>
   </div>
 </div>
 
@@ -295,6 +253,7 @@
   <p class="mode-note">
     Uncheck tools to disable them. Disabled tools are hidden from MCP clients and cannot be called.
     Infrastructure tools (listAccounts, listFolders, getAccountAccess) cannot be disabled.
+    The only editing tool, <code>updateMessage</code>, marks messages as read or unread.
   </p>
   <p class="mode-note">
     Once you restrict Tool Access, tools added by future updates start unchecked.
@@ -305,157 +264,10 @@
   </ul>
   <div class="save-row">
     <button id="saveToolsBtn" disabled>Save</button>
-    <span id="saveToolsStatus" class="save-status"></span>
+    <span id="saveToolsStatus" class="save-status" role="status"></span>
   </div>
 </div>
 
-<div class="section">
-  <h2>Authentication</h2>
-  <div class="token-row">
-    <label for="currentAuthToken">Active token:</label>
-    <input type="text" id="currentAuthToken" readonly placeholder="Not available">
-    <button id="copyAuthTokenBtn" disabled>Copy</button>
-    <span id="copyAuthTokenStatus" class="save-status"></span>
-  </div>
-  <p class="mode-note warning-note">
-    Stable token mode keeps the same token across restarts. If the connection file leaks,
-    the token stays valid until you regenerate or clear it. Saving or clearing a stable token restarts the MCP listener and updates the active token immediately.
-    The stored stable token is cleared on uninstall only while the add-on is enabled (best effort).
-    If you disable the add-on before uninstalling, regenerate the token before using it again.
-  </p>
-  <ul class="account-list">
-    <li>
-      <label>
-        <input type="checkbox" id="useStableAuthToken">
-        <span>Use stable token</span>
-      </label>
-    </li>
-  </ul>
-  <div id="stableAuthTokenControls" hidden>
-    <div class="token-row">
-      <label for="stableAuthToken">Stable token:</label>
-      <input type="text" id="stableAuthToken" autocomplete="off" spellcheck="false">
-      <button id="generateStableAuthTokenBtn">Generate</button>
-    </div>
-    <div class="save-row">
-      <button id="regenerateStableAuthTokenBtn">Regenerate</button>
-    </div>
-  </div>
-  <div class="save-row">
-    <span id="stableAuthTokenStatus" class="save-status"></span>
-  </div>
-</div>
-
-<div class="section">
-  <h2>Send Safety</h2>
-  <p class="mode-note">
-    This setting is enabled by default. While enabled, MCP clients requesting
-    <code>skipReview: true</code> on sendMail, replyToMessage, forwardMessage,
-    or createTask are rejected. Event creation requires review unless the
-    calendar option below applies. Scheduling delivery through Send Later with
-    <code>saveDraft</code> and <code>sendAt</code> is also rejected; plain drafts
-    remain available.
-    Re-enabling this block does not cancel already scheduled drafts.
-    Adding event attendees is blocked. Events with attendees other
-    than the calendar user are read-only through MCP: updates and deletions,
-    including individual occurrences, are rejected even when attendees are
-    omitted from the request. Exchange/Owl or CalDAV may email invitations,
-    updates, or cancellations with the event title and description without
-    review. Disabling this setting allows these writes, <code>skipReview</code>,
-    and scheduled drafts. Scheduling still requires the sendMail tool to be
-    enabled and an identity permitted by the unreviewed-send encryption checks.
-  </p>
-  <p class="mode-note">
-    Direct sendMail also requires at least one effective recipient, including
-    enabled automatic Cc/Bcc. Direct mail sends, replies, and forwards require
-    review when their conservative size estimate exceeds Thunderbird's positive
-    large-message threshold, or the threshold/estimate cannot be read safely.
-    The add-on does not change that preference. dryRunCompose reports the same
-    blockers; review windows remain available.
-  </p>
-  <ul class="account-list">
-    <li>
-      <label>
-        <input type="checkbox" id="blockSkipReview">
-        <span>Block <code>skipReview</code> (default)</span>
-      </label>
-    </li>
-  </ul>
-  <div class="save-row">
-    <button id="saveSkipReviewBtn" disabled>Save</button>
-    <span id="saveSkipReviewStatus" class="save-status"></span>
-  </div>
-  <h3>Calendar Safety</h3>
-  <p class="mode-note">
-    Off by default. While Block <code>skipReview</code> is on, this option lets
-    MCP clients use <code>skipReview: true</code> only with attendee-free
-    <code>createEvent</code> calls.
-  </p>
-  <ul class="account-list">
-    <li>
-      <label>
-        <input type="checkbox" id="allowSkipReviewAttendeeFreeEvents" disabled>
-        <span>Allow attendee-free events to skip review</span>
-      </label>
-    </li>
-  </ul>
-  <div class="save-row">
-    <button id="saveAttendeeFreeEventsBtn" disabled>Save</button>
-    <span id="saveAttendeeFreeEventsStatus" class="save-status" role="status"></span>
-  </div>
-</div>
-
-<div class="section">
-  <h2>Filter Send Actions</h2>
-  <p class="mode-note">
-    Disabled by default. Enabling this lets MCP clients create, change, and run
-    filters that forward messages or reply from templates without a compose
-    review window. This setting is independent of Block <code>skipReview</code>.
-  </p>
-  <ul class="account-list">
-    <li>
-      <label>
-        <input type="checkbox" id="allowFilterSendActions" disabled>
-        <span>Allow automatic Forward/Reply filter actions</span>
-      </label>
-    </li>
-  </ul>
-  <p class="mode-note">
-    Turning this off does not disable saved filters or stop Thunderbird from
-    running them automatically. You can still disable or delete existing
-    Forward/Reply rules through MCP.
-  </p>
-  <div class="save-row">
-    <button id="saveFilterSendActionsBtn" disabled>Save</button>
-    <span id="saveFilterSendActionsStatus" class="save-status"></span>
-  </div>
-</div>
-
-<div class="section">
-  <h2>Contact Writes</h2>
-  <p class="mode-note">
-    Disabled by default. Enabling this lets MCP clients create, change, and
-    delete contacts in your address books. Changes are saved immediately without
-    a review step. Reading contacts does not require this permission.
-    Tool Access still applies. If mail account access is restricted, also enable
-    Allow all address books in Privacy. Turning this off blocks future MCP changes;
-    it does not undo saved changes.
-  </p>
-  <ul class="account-list">
-    <li>
-      <label>
-        <input type="checkbox" id="allowContactWrites" disabled>
-        <span>Allow contact writes (createContact, updateContact, deleteContact)</span>
-      </label>
-    </li>
-  </ul>
-  <div class="save-row">
-    <button id="saveContactWritesBtn" disabled>Save</button>
-    <span id="saveContactWritesStatus" class="save-status"></span>
-  </div>
-</div>
-
-<script src="tool-access.js"></script>
 <script src="options.js"></script>
 </body>
 </html>

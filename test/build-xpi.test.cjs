@@ -28,12 +28,16 @@ describe("XPI packaging", { skip: process.platform !== "linux" || !hasZipTools }
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
   for (const [command, script] of [["bash", "scripts/build.sh"], [process.execPath, "scripts/build-xpi.cjs"]]) {
-    it(`ships the unchanged MIT notice at the XPI root with ${script}`, () => {
+    it(`packages Slim without an update feed and retains the MIT notice with ${script}`, () => {
       execFileSync(command, [script], { cwd: root, stdio: "pipe" });
       assert.equal(execFileSync("unzip", ["-p", xpi, "LICENSE"], { encoding: "utf8" }),
         fs.readFileSync(path.join(project, "LICENSE"), "utf8"));
       const manifest = JSON.parse(execFileSync("unzip", ["-p", xpi, "manifest.json"], { encoding: "utf8" }));
       assert.equal(manifest.version, JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version);
+      assert.equal(manifest.name, "Thunderbird MCP Slim");
+      const { gecko } = manifest.browser_specific_settings;
+      assert.equal(gecko.id, "thunderbird-mcp-slim@lei4519.github.io");
+      assert.equal(gecko.update_url, undefined);
     });
   }
 

@@ -29,7 +29,7 @@ function getConstantDeclaration(name) {
 }
 
 function loadPrivacyRuntime({
-  initial = {}, unreadable = [], legacyAddonManager = false, legacy = false, initialize = true,
+  initial = {}, unreadable = [], legacy = false, initialize = true,
   values = new Map(), writeErrors = new Set(), beforeWrite = () => {},
   defaults = new Map(), locked = new Set(), exposeLocks = true,
   policyTransform = code => code, schemaTransform = code => code,
@@ -38,9 +38,6 @@ function loadPrivacyRuntime({
   const writes = [];
   const calls = [];
   const handlerResults = new Map();
-  const addonListeners = new Set();
-  const addedListeners = [];
-  const removedListeners = [];
   const warnings = [];
   const prefTypes = { PREF_INVALID: 0, PREF_STRING: 32, PREF_INT: 64, PREF_BOOL: 128 };
   // Reuse the existing memory preference boundary; allow restarts over the same
@@ -104,16 +101,6 @@ function loadPrivacyRuntime({
       values.delete(name);
     },
   };
-  const AddonManager = {
-    addAddonListener(listener) {
-      addedListeners.push(listener);
-      addonListeners.add(listener);
-    },
-    removeAddonListener(listener) {
-      removedListeners.push(listener);
-      addonListeners.delete(listener);
-    },
-  };
   const accounts = [
     { key: "account1", incomingServer: { prettyName: "First account", type: "imap" } },
     { key: "account2", incomingServer: { prettyName: "Second account", type: "pop3" } },
@@ -124,7 +111,7 @@ function loadPrivacyRuntime({
     authToken: "fixture-token", timingSafeEqual: (a, b) => a === b,
     MAX_REQUEST_BODY: 1024 * 1024, readRequestBody: request => request.body,
     Services: { prefs, uuid: { generateUUID: randomUUID }, scriptloader: { loadSubScript(url, scope) {
-      assert.equal(url, "resource://thunderbird-mcp/tool-access.js");
+      assert.equal(url, "resource://thunderbird-mcp-slim/tool-access.js");
       vm.runInNewContext(policyTransform(fs.readFileSync(path.resolve(__dirname, "../../extension/tool-access.js"), "utf8")), scope);
     } } },
     Ci: { nsIPrefBranch: prefTypes },
@@ -133,20 +120,14 @@ function loadPrivacyRuntime({
         if (uri === "resource:///modules/MailServices.sys.mjs") {
           return { MailServices: { accounts: { accounts } } };
         }
-        assert.equal(uri, "resource://gre/modules/AddonManager.sys.mjs");
-        if (legacyAddonManager) throw new Error("ES module unavailable");
-        return { AddonManager };
-      },
-      import(uri) {
-        assert.equal(uri, "resource://gre/modules/AddonManager.jsm");
-        return { AddonManager };
+        throw new Error(`Unexpected import: ${uri}`);
       },
     },
     console: { warn: (...args) => warnings.push(args), error() {} },
   };
   const prefConstants = [
-    "PREF_ALLOWED_ACCOUNTS", "PREF_DISABLED_TOOLS", "PREF_TOOL_ACCESS_STATE", "PREF_TOOL_ACCESS_CUSTOMIZED", "PREF_BLOCK_SKIPREVIEW",
-    "PREF_STABLE_AUTH_TOKEN", "PREF_GET_MESSAGES_LIMIT", "PREF_ALLOW_ENCRYPTED_MESSAGES",
+    "PREF_ALLOWED_ACCOUNTS", "PREF_DISABLED_TOOLS", "PREF_TOOL_ACCESS_STATE", "PREF_TOOL_ACCESS_CUSTOMIZED",
+    "PREF_GET_MESSAGES_LIMIT", "PREF_ALLOW_ENCRYPTED_MESSAGES",
     "PREF_ALLOW_ALL_CALENDARS", "PREF_ALLOW_ALL_ADDRESS_BOOKS",
   ];
   const constants = [
@@ -158,7 +139,6 @@ function loadPrivacyRuntime({
     getMarkedApiSnippet("// BEGIN TOOL ACCESS IMPORT", "// END TOOL ACCESS IMPORT"),
     ...constants.map(getConstantDeclaration),
     getMarkedApiSnippet("// BEGIN CONTACT FIELD CONSTANTS", "// END CONTACT FIELD CONSTANTS"),
-    getMarkedApiSnippet("// BEGIN OUTBOUND ATTACHMENT LIMITS", "// END OUTBOUND ATTACHMENT LIMITS"),
     getMarkedApiSnippet("// BEGIN MESSAGE HEADER LIMITS", "// END MESSAGE HEADER LIMITS"),
     getMarkedApiSnippet("// BEGIN SEARCH RESULT LIMITS", "// END SEARCH RESULT LIMITS"),
     getMarkedApiSnippet("function normalizeGetMessagesLimit(", "// BEGIN TOOL SCHEMA BUILDER"),
@@ -186,16 +166,9 @@ function loadPrivacyRuntime({
     "this.isAccountAllowed = isAccountAllowed;",
     "this.isToolEnabled = isToolEnabled;",
     "this.isPrivacyOptInEnabled = isPrivacyOptInEnabled;",
-    "this.isAddressBookAccessRestricted = isAddressBookAccessRestricted;",
     "this.callTool = callTool;",
     "this.stripInvisibleCharacters = stripInvisibleCharacters;",
     "this.sanitizeToolResultText = sanitizeToolResultText;",
-    "this.registerUninstallListener = function(context) {",
-    getMarkedApiSnippet("// BEGIN UNINSTALL LISTENER REGISTRATION", "// END UNINSTALL LISTENER REGISTRATION"),
-    "};",
-    "this.removeUninstallListener = function() {",
-    getMarkedApiSnippet("// BEGIN UNINSTALL LISTENER REMOVAL", "// END UNINSTALL LISTENER REMOVAL"),
-    "};",
   ].join("\n"), sandbox);
 
   for (const [name, value] of Object.entries(initial)) {
@@ -221,7 +194,7 @@ function loadPrivacyRuntime({
     "this.ensureToolAccessState = ensureToolAccessState;",
   ].join("\n"), sandbox);
   for (const tool of sandbox.tools) {
-    const handler = tool.name === "sendMail" ? "composeMail" : tool.name;
+    const handler = tool.name;
     sandbox[handler] = (...args) => {
       calls.push({ name: tool.name, args });
       return handlerResults.has(tool.name)
@@ -229,8 +202,8 @@ function loadPrivacyRuntime({
     };
   }
   return {
-    ...sandbox, values, defaults, locked, writes, writeErrors, readErrors, calls, handlerResults, addonListeners,
-    addedListeners, removedListeners, warnings,
+    ...sandbox, values, defaults, locked, writes, writeErrors, readErrors, calls, handlerResults,
+    warnings,
     http(method, params) {
       // Reuse validation.test.cjs's complete production HTTP boundary.
       return new Promise(resolve => {

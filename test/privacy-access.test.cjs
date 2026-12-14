@@ -132,18 +132,26 @@ describe("Calendar and address-book access at the production tool dispatcher", (
     });
   }
 
-  it("discards provider results when access is revoked during an event read", async () => {
-    const runtime = loadPrivacyRuntime({ initial: { PREF_ALLOW_ALL_CALENDARS: true } });
-    let complete;
-    runtime.handlerResults.set("listEvents", new Promise(resolve => { complete = resolve; }));
-    const pending = runtime.callTool("listEvents", {});
-    assert.equal(runtime.calls.length, 1);
-    await runtime.options.setPrivacySettings(false, false, false);
-    complete([{ title: "private event" }]);
-    const result = await pending;
-    assert.match(result.error, /Allow all calendars/);
-    assert.doesNotMatch(JSON.stringify(result), /private event/);
-  });
+  for (const scope of ["grant", "tool"]) {
+    it(`withholds pending events after revoking the calendar ${scope}`, async () => {
+      const runtime = loadPrivacyRuntime({ initial: { PREF_ALLOW_ALL_CALENDARS: true } });
+      let complete;
+      runtime.handlerResults.set("listEvents", new Promise(resolve => { complete = resolve; }));
+      const pending = runtime.callTool("listEvents", {});
+      assert.equal(runtime.calls.length, 1);
+      if (scope === "grant") {
+        await runtime.options.setPrivacySettings(false, false, false);
+      } else {
+        const { revision } = await runtime.options.getToolAccessConfig();
+        const saved = await runtime.options.setToolAccess(["listEvents"], undefined, revision);
+        assert.equal(saved.success, true);
+      }
+      complete([{ title: "private event" }]);
+      const result = await pending;
+      assert.match(result.error, scope === "grant" ? /Allow all calendars/ : /disabled/);
+      assert.doesNotMatch(JSON.stringify(result), /private event/);
+    });
+  }
 
   for (const group of ["calendar", "contacts"]) {
     it(`allows only ${group} after its options checkbox is enabled`, async () => {

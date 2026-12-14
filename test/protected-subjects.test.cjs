@@ -129,6 +129,21 @@ function plain(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+it("skips denied and virtual descendants before opening their databases", () => {
+  const { api, folder } = loadTools();
+  const sibling = { URI: `${folder.URI}/sibling`, prettyName: "Sibling" };
+  sibling.msgDatabase = { enumerateMessages: () => [makeHeader(sibling, { id: "visible" })] };
+  let opened = 0;
+  const denied = { get msgDatabase() { opened++; return null; } };
+  const virtual = { flags: 0x20, get msgDatabase() { opened++; return null; } };
+  folder.hasSubFolders = true;
+  folder.subFolders = [denied, virtual, sibling];
+  api.isFolderAccessible = item => item !== denied;
+  const rows = plain(api.getRecentMessages(folder.URI, 36500));
+  assert.equal(opened, 0);
+  assert.deepEqual(rows.map(row => row.id), ["visible"]);
+});
+
 describe("getRecentMessages rows cap address lists", () => {
   const longList = "a@x, b@x, c@x, d@x";
   const shortList = "a@x, b@x, c@x (+1 more)";
